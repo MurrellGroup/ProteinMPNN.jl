@@ -56,3 +56,77 @@ end
     sample_s_roundtrip = aa_convert(sample_s_mpnn; rev = true)
     @test sample_s_roundtrip ≈ sample_s
 end
+
+@testset "Graph Utils Parity" begin
+    fixture_path = joinpath(
+        pkgdir(ProteinMPNN),
+        "reference",
+        "baselines",
+        "1O91_chainA_seed0_batch2_temp0p1.npz",
+    )
+    fixture = load_baseline_npz(fixture_path)
+
+    X = fixture["inputs_X"]
+    mask = vec(Float32.(fixture["inputs_mask"]))
+    residue_idx = vec(Int.(fixture["inputs_residue_idx"]))
+    chain_idx = vec(Int.(fixture["inputs_chain_idx"]))
+
+    E_idx_ref0 = Int.(fixture["raw_edge_idx"])
+    E_idx_jl = edge_index_from_ca(X[:, 2, :], mask; top_k = size(E_idx_ref0, 2))
+    @test (E_idx_jl .- 1) == E_idx_ref0
+
+    mask_attend_jl = mask_attend_from_mask(mask, E_idx_jl)
+    @test mask_attend_jl ≈ fixture["raw_mask_attend"] atol = 1e-6
+
+    order0 = Int.(fixture["raw_decoding_order0"])
+    ar_jl = get_ar_mask(order0)
+    @test ar_jl ≈ fixture["raw_ar_mask0"] atol = 1e-6
+
+    ar_masks = autoregressive_masks(mask, E_idx_jl, order0)
+    @test ar_masks.ar_mask_attend ≈ fixture["raw_ar_mask_attend0"] atol = 1e-6
+    @test ar_masks.mask_bw ≈ fixture["raw_mask_bw0"] atol = 1e-6
+    @test ar_masks.mask_fw ≈ fixture["raw_mask_fw0"] atol = 1e-6
+
+    raw = raw_edge_features(X, mask, residue_idx, chain_idx; top_k = size(E_idx_ref0, 2), num_rbf = 16)
+    @test (raw.E_idx .- 1) == E_idx_ref0
+    @test raw.offset_neighbors == Int.(fixture["raw_offset_neighbors"])
+    @test raw.chain_neighbors == Int.(fixture["raw_chain_neighbors"])
+    @test raw.positional_buckets == Int.(fixture["raw_positional_bucket"])
+    @test maximum(abs.(raw.positional_onehot .- fixture["raw_positional_onehot"])) <= 1e-6
+    @test maximum(abs.(raw.rbf_all .- fixture["raw_rbf_all"])) <= 2e-5
+end
+
+@testset "NN Ops Parity" begin
+    fixture_path = joinpath(
+        pkgdir(ProteinMPNN),
+        "reference",
+        "baselines",
+        "1O91_chainA_seed0_batch2_temp0p1.npz",
+    )
+    fixture = load_baseline_npz(fixture_path)
+
+    pos_onehot = fixture["raw_positional_onehot"]
+    rbf_all = fixture["raw_rbf_all"]
+    pos_w = fixture["raw_param_pos_w"]
+    pos_b = vec(fixture["raw_param_pos_b"])
+    edge_w = fixture["raw_param_edge_w"]
+    norm_scale = vec(fixture["raw_param_norm_scale"])
+    norm_offset = vec(fixture["raw_param_norm_offset"])
+    W_e_w = fixture["raw_param_W_e_w"]
+    W_e_b = vec(fixture["raw_param_W_e_b"])
+
+    E_positional = linear_lastdim(pos_onehot, pos_w, pos_b)
+    @test maximum(abs.(E_positional .- fixture["raw_E_positional"])) <= 2e-5
+
+    E_concat = cat(E_positional, rbf_all; dims = 3)
+    @test maximum(abs.(E_concat .- fixture["raw_E_concat"])) <= 2e-5
+
+    E_emb = linear_lastdim(E_concat, edge_w, nothing)
+    @test maximum(abs.(E_emb .- fixture["raw_E_emb"])) <= 2e-5
+
+    E_norm = layernorm_lastdim(E_emb, norm_scale, norm_offset; eps = 1e-5)
+    @test maximum(abs.(E_norm .- fixture["raw_E_norm"])) <= 2e-5
+
+    h_E0 = linear_lastdim(E_norm, W_e_w, W_e_b)
+    @test maximum(abs.(h_E0 .- fixture["raw_h_E0"])) <= 3e-5
+end
