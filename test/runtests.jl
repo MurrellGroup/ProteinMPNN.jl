@@ -129,4 +129,14 @@ end
 
     h_E0 = linear_lastdim(E_norm, W_e_w, W_e_b)
     @test maximum(abs.(h_E0 .- fixture["raw_h_E0"])) <= 3e-5
+
+    params = EdgeProjectionParams(pos_w, pos_b, edge_w, norm_scale, norm_offset)
+    projected = project_edge_embeddings(pos_onehot, rbf_all, params; eps = 1e-5)
+    @test maximum(abs.(projected.E_positional .- fixture["raw_E_positional"])) <= 2e-5
+    @test maximum(abs.(projected.E_concat .- fixture["raw_E_concat"])) <= 2e-5
+    @test maximum(abs.(projected.E_emb .- fixture["raw_E_emb"])) <= 2e-5
+    @test maximum(abs.(projected.E_norm .- fixture["raw_E_norm"])) <= 2e-5
+
+    h_E0_block = initial_edge_state(projected.E_norm, W_e_w, W_e_b)
+    @test maximum(abs.(h_E0_block .- fixture["raw_h_E0"])) <= 3e-5
 end
