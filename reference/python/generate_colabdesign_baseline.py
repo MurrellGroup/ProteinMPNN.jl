@@ -334,7 +334,10 @@ def main() -> None:
     import jax
     import numpy as np
     import jax.numpy as jnp
+    import haiku as hk
     from colabdesign.mpnn import mk_mpnn_model
+    from colabdesign.mpnn.model import _aa_convert
+    from colabdesign.mpnn.modules import ProteinMPNN as ProteinMPNNModule
 
     args.output_prefix.parent.mkdir(parents=True, exist_ok=True)
 
@@ -357,7 +360,8 @@ def main() -> None:
     )
     unconditional_logits = model.get_unconditional_logits()
 
-    raw = _raw_feature_baseline(jax, jnp, model._inputs, top_k=30)
+    raw_top_k = int(model._model.config["k_neighbors"])
+    raw = _raw_feature_baseline(jax, jnp, model._inputs, top_k=raw_top_k)
     decoding_order0 = jnp.asarray(sampled["decoding_order"])[0]
     ar_mask0 = _get_ar_mask(jnp, decoding_order0)
     ar_mask_attend0 = jnp.take_along_axis(ar_mask0, raw["raw_edge_idx"], 1)
@@ -373,6 +377,7 @@ def main() -> None:
     norm_offset = params["protein_mpnn/~/protein_features/~/norm_edges"]["offset"]
     W_e_w = params["protein_mpnn/~/W_e"]["w"]
     W_e_b = params["protein_mpnn/~/W_e"]["b"]
+    W_s = params["protein_mpnn/~/embed_token"]["W_s"]
 
     E_positional = _linear_lastdim(jnp, raw["raw_positional_onehot"], pos_w, pos_b)
     E_concat = jnp.concatenate([E_positional, raw["raw_rbf_all"]], axis=-1)
@@ -431,6 +436,30 @@ def main() -> None:
     W_out_b = params["protein_mpnn/~/W_out"]["b"]
     uncond_logits_internal = _linear_lastdim(jnp, h_V_dec_prev, W_out_w, W_out_b)
 
+    # Controlled sampling reference with explicit key/order for parity testing.
+    L = model._inputs["X"].shape[0]
+    sample_ctrl_order = jnp.arange(L)[:, None]
+    sample_ctrl_key = jax.random.PRNGKey(123)
+    sample_ctrl_bias = _aa_convert(model._inputs["bias"])
+    sample_ctrl_inputs = {
+        "X": jnp.asarray(model._inputs["X"]),
+        "mask": jnp.asarray(model._inputs["mask"]),
+        "residue_idx": jnp.asarray(model._inputs["residue_idx"]),
+        "chain_idx": jnp.asarray(model._inputs["chain_idx"]),
+        "temperature": 0.1,
+        "decoding_order": sample_ctrl_order,
+        "bias": jnp.asarray(sample_ctrl_bias),
+    }
+    sample_ctrl = model._model.sample(model._model.params, sample_ctrl_key, sample_ctrl_inputs)
+    def _forward_sample_key(_):
+        _ = ProteinMPNNModule(**model._model.config)
+        return hk.next_rng_key()
+
+    sample_key_fn = hk.transform(_forward_sample_key).apply
+    sample_ctrl_model_key = sample_key_fn(model._model.params, sample_ctrl_key, None)
+    sample_ctrl_step_keys = jax.random.split(sample_ctrl_model_key, sample_ctrl_order.shape[0])
+    sample_ctrl_gumbel = jax.vmap(lambda k: jax.random.gumbel(k, (1, 21)))(sample_ctrl_step_keys)
+
     data = {
         "inputs_X": np.asarray(model._inputs["X"]),
         "inputs_mask": np.asarray(model._inputs["mask"]),
@@ -442,6 +471,7 @@ def main() -> None:
         "native_logits": np.asarray(native["logits"]),
         "native_score": np.asarray(native["score"]),
         "native_seqid": np.asarray(native["seqid"]),
+        "native_decoding_order": np.asarray(native["decoding_order"]),
         "sample_S": np.asarray(sampled["S"]),
         "sample_logits": np.asarray(sampled["logits"]),
         "sample_decoding_order": np.asarray(sampled["decoding_order"]),
@@ -449,6 +479,7 @@ def main() -> None:
         "sample_seqid": np.asarray(sampled["seqid"]),
         "unconditional_logits": np.asarray(unconditional_logits),
         "raw_edge_idx": np.asarray(raw["raw_edge_idx"]),
+        "raw_top_k": np.asarray(raw_top_k),
         "raw_rbf_all": np.asarray(raw["raw_rbf_all"]),
         "raw_offset_neighbors": np.asarray(raw["raw_offset_neighbors"]),
         "raw_chain_neighbors": np.asarray(raw["raw_chain_neighbors"]),
@@ -467,6 +498,7 @@ def main() -> None:
         "raw_param_norm_offset": np.asarray(norm_offset),
         "raw_param_W_e_w": np.asarray(W_e_w),
         "raw_param_W_e_b": np.asarray(W_e_b),
+        "raw_param_W_s": np.asarray(W_s),
         "raw_param_W_out_w": np.asarray(W_out_w),
         "raw_param_W_out_b": np.asarray(W_out_b),
         "raw_E_positional": np.asarray(E_positional),
@@ -505,6 +537,14 @@ def main() -> None:
         "dec_uncond_h_EX_encoder": np.asarray(h_EX_encoder),
         "dec_uncond_h_EXV_encoder": np.asarray(h_EXV_encoder),
         "dec_uncond_logits_internal": np.asarray(uncond_logits_internal),
+        "sample_ctrl_key": np.asarray(sample_ctrl_key),
+        "sample_ctrl_model_key": np.asarray(sample_ctrl_model_key),
+        "sample_ctrl_order": np.asarray(sample_ctrl_order),
+        "sample_ctrl_bias_internal": np.asarray(sample_ctrl_bias),
+        "sample_ctrl_gumbel": np.asarray(sample_ctrl_gumbel),
+        "sample_ctrl_S_internal": np.asarray(sample_ctrl["S"]),
+        "sample_ctrl_logits_internal": np.asarray(sample_ctrl["logits"]),
+        "sample_ctrl_logits_af": np.asarray(_aa_convert(sample_ctrl["logits"], rev=True)),
     }
     for layer_idx in (1, 2):
         enc = enc_layers[layer_idx]

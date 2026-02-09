@@ -292,3 +292,80 @@ end
     @test maximum(abs.(out.h_V_states[4] .- fixture["dec2_h_V1"])) <= 1.2e-4
     @test maximum(abs.(out.logits_internal .- fixture["dec_uncond_logits_internal"])) <= 1.5e-4
 end
+
+@testset "End-to-End Score Parity" begin
+    fixture_path = joinpath(
+        pkgdir(ProteinMPNN),
+        "reference",
+        "baselines",
+        "1O91_chainA_seed0_batch2_temp0p1.npz",
+    )
+    fixture = load_baseline_npz(fixture_path)
+    params = params_from_fixture(fixture)
+
+    X = fixture["inputs_X"]
+    mask = vec(Float32.(fixture["inputs_mask"]))
+    residue_idx = vec(Int.(fixture["inputs_residue_idx"]))
+    chain_idx = vec(Int.(fixture["inputs_chain_idx"]))
+    S_native = vec(Int.(fixture["inputs_S"]))
+    native_order = fixture["native_decoding_order"]
+
+    cond = score_logits(
+        params,
+        X,
+        mask,
+        residue_idx,
+        chain_idx;
+        S = S_native,
+        decoding_order = native_order,
+    )
+    @test maximum(abs.(cond.logits .- fixture["native_logits"])) <= 2.5e-4
+
+    L = length(mask)
+    uncond = score_logits(
+        params,
+        X,
+        mask,
+        residue_idx,
+        chain_idx;
+        S = S_native,
+        ar_mask = zeros(Float32, L, L),
+    )
+    @test maximum(abs.(uncond.logits .- fixture["unconditional_logits"])) <= 2.5e-4
+end
+
+@testset "Controlled Sampling Parity" begin
+    fixture_path = joinpath(
+        pkgdir(ProteinMPNN),
+        "reference",
+        "baselines",
+        "1O91_chainA_seed0_batch2_temp0p1.npz",
+    )
+    fixture = load_baseline_npz(fixture_path)
+    params = params_from_fixture(fixture)
+
+    X = fixture["inputs_X"]
+    mask = vec(Float32.(fixture["inputs_mask"]))
+    residue_idx = vec(Int.(fixture["inputs_residue_idx"]))
+    chain_idx = vec(Int.(fixture["inputs_chain_idx"]))
+
+    order = Int.(fixture["sample_ctrl_order"]) .+ 1
+    bias_internal = fixture["sample_ctrl_bias_internal"]
+    gumbel = fixture["sample_ctrl_gumbel"]
+
+    out = sample_with_gumbel(
+        params,
+        X,
+        mask,
+        residue_idx,
+        chain_idx;
+        decoding_order = order,
+        temperature = 0.1,
+        bias = bias_internal,
+        gumbel_noise = gumbel,
+    )
+
+    @test maximum(abs.(out.S .- fixture["sample_ctrl_S_internal"])) <= 1e-6
+    @test maximum(abs.(out.logits_internal .- fixture["sample_ctrl_logits_internal"])) <= 1.6e-4
+    @test maximum(abs.(aa_convert(out.logits_internal; rev = true) .- fixture["sample_ctrl_logits_af"])) <= 1.6e-4
+end

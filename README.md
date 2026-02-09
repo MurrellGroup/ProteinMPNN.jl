@@ -19,6 +19,10 @@ JAX ColabDesign implementation.
   - edge projection + layernorm + `W_e`
   - encoder layer/stack forward
   - unconditional decoder stack forward
+- End-to-end parity checks are in place for:
+  - conditional `score` logits vs ColabDesign/JAX
+  - unconditional logits (`ar_mask = 0`) vs ColabDesign/JAX
+  - controlled autoregressive sampling with fixed gumbel noise
 - Julia tests validate baseline fixture compatibility.
 
 ## Local reference setup

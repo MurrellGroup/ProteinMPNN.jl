@@ -44,12 +44,12 @@ function gather_nodes_by_edge(
     zero_based::Bool = false,
 )
     L, K = size(E_idx)
-    size(node_features, 1) == L || throw(ArgumentError("node_features rows must match E_idx rows"))
+    N = size(node_features, 1)
     C = size(node_features, 2)
     out = Array{Float32}(undef, L, K, C)
     @inbounds for i in 1:L, k in 1:K
         idx = Int(E_idx[i, k]) + (zero_based ? 1 : 0)
-        1 <= idx <= L || throw(ArgumentError("neighbor index out of bounds"))
+        1 <= idx <= N || throw(ArgumentError("neighbor index out of bounds"))
         for c in 1:C
             out[i, k, c] = Float32(node_features[idx, c])
         end
@@ -64,7 +64,6 @@ function cat_neighbors_nodes(
     zero_based::Bool = false,
 )
     L, K, Cn = size(h_neighbors)
-    size(h_nodes, 1) == L || throw(ArgumentError("h_nodes rows must match h_neighbors rows"))
     gathered = gather_nodes_by_edge(h_nodes, E_idx; zero_based = zero_based)
     Cg = size(gathered, 3)
     out = Array{Float32}(undef, L, K, Cn + Cg)
