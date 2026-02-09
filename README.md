@@ -13,6 +13,12 @@ JAX ColabDesign implementation.
   - alphabet conversion parity utilities (`aa_convert`)
   - input helpers (`chain_index_from_lengths`, `make_bias`)
   - baseline fixture loading (`load_baseline_npz`)
+- Feature/encoder/decoder parity blocks are implemented and tested against
+  dumped ColabDesign intermediates:
+  - raw edge feature construction
+  - edge projection + layernorm + `W_e`
+  - encoder layer/stack forward
+  - unconditional decoder stack forward
 - Julia tests validate baseline fixture compatibility.
 
 ## Local reference setup

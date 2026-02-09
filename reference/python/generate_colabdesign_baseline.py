@@ -156,6 +156,152 @@ def _layer_norm_lastdim(jnp, x, scale, offset, eps=1e-5):
     return xhat * scale + offset
 
 
+def _gather_nodes(jnp, nodes, neighbor_idx):
+    neighbors_flat = neighbor_idx.reshape((1, -1))
+    neighbors_flat = jnp.tile(neighbors_flat[..., None], (1, 1, nodes.shape[-1]))
+    neighbor_features = jnp.take_along_axis(nodes[None], neighbors_flat, axis=1)
+    neighbor_features = neighbor_features.reshape((1,) + neighbor_idx.shape + (nodes.shape[-1],))
+    return neighbor_features[0]
+
+
+def _cat_neighbors_nodes(jnp, h_nodes, h_neighbors, E_idx):
+    h_nodes_g = _gather_nodes(jnp, h_nodes, E_idx)
+    return jnp.concatenate([h_neighbors, h_nodes_g], axis=-1)
+
+
+def _gelu_exact(jax, x):
+    return jax.nn.gelu(x, approximate=False)
+
+
+def _positionwise_ff(jax, jnp, x, W_in_w, W_in_b, W_out_w, W_out_b):
+    h = _linear_lastdim(jnp, x, W_in_w, W_in_b)
+    h = _gelu_exact(jax, h)
+    return _linear_lastdim(jnp, h, W_out_w, W_out_b)
+
+
+def _enc_layer_forward(jax, jnp, h_V, h_E, E_idx, mask_V, mask_attend, P, scale=30.0):
+    h_EV = _cat_neighbors_nodes(jnp, h_V, h_E, E_idx)
+    h_V_expand = jnp.tile(h_V[:, None, :], (1, h_EV.shape[1], 1))
+    h_EV = jnp.concatenate([h_V_expand, h_EV], axis=-1)
+
+    h_message = _linear_lastdim(
+        jnp,
+        _gelu_exact(
+            jax,
+            _linear_lastdim(
+                jnp,
+                _gelu_exact(jax, _linear_lastdim(jnp, h_EV, P["W1_w"], P["W1_b"])),
+                P["W2_w"],
+                P["W2_b"],
+            ),
+        ),
+        P["W3_w"],
+        P["W3_b"],
+    )
+    h_message = mask_attend[..., None] * h_message
+    dh = jnp.sum(h_message, axis=-2) / scale
+    h_V = _layer_norm_lastdim(jnp, h_V + dh, P["norm1_scale"], P["norm1_offset"], eps=1e-5)
+
+    dh2 = _positionwise_ff(jax, jnp, h_V, P["dense_in_w"], P["dense_in_b"], P["dense_out_w"], P["dense_out_b"])
+    h_V = _layer_norm_lastdim(jnp, h_V + dh2, P["norm2_scale"], P["norm2_offset"], eps=1e-5)
+    h_V = mask_V[:, None] * h_V
+
+    h_EV2 = _cat_neighbors_nodes(jnp, h_V, h_E, E_idx)
+    h_V_expand2 = jnp.tile(h_V[:, None, :], (1, h_EV2.shape[1], 1))
+    h_EV2 = jnp.concatenate([h_V_expand2, h_EV2], axis=-1)
+    h_message2 = _linear_lastdim(
+        jnp,
+        _gelu_exact(
+            jax,
+            _linear_lastdim(
+                jnp,
+                _gelu_exact(jax, _linear_lastdim(jnp, h_EV2, P["W11_w"], P["W11_b"])),
+                P["W12_w"],
+                P["W12_b"],
+            ),
+        ),
+        P["W13_w"],
+        P["W13_b"],
+    )
+    h_E = _layer_norm_lastdim(jnp, h_E + h_message2, P["norm3_scale"], P["norm3_offset"], eps=1e-5)
+    return h_V, h_E
+
+
+def _enc_params(params, layer_idx: int):
+    module_prefix = "protein_mpnn/~/enc_layer" if layer_idx == 0 else f"protein_mpnn/~/enc_layer_{layer_idx}"
+    layer_tag = f"enc{layer_idx}"
+    return {
+        "W1_w": params[f"{module_prefix}/~/{layer_tag}_W1"]["w"],
+        "W1_b": params[f"{module_prefix}/~/{layer_tag}_W1"]["b"],
+        "W2_w": params[f"{module_prefix}/~/{layer_tag}_W2"]["w"],
+        "W2_b": params[f"{module_prefix}/~/{layer_tag}_W2"]["b"],
+        "W3_w": params[f"{module_prefix}/~/{layer_tag}_W3"]["w"],
+        "W3_b": params[f"{module_prefix}/~/{layer_tag}_W3"]["b"],
+        "W11_w": params[f"{module_prefix}/~/{layer_tag}_W11"]["w"],
+        "W11_b": params[f"{module_prefix}/~/{layer_tag}_W11"]["b"],
+        "W12_w": params[f"{module_prefix}/~/{layer_tag}_W12"]["w"],
+        "W12_b": params[f"{module_prefix}/~/{layer_tag}_W12"]["b"],
+        "W13_w": params[f"{module_prefix}/~/{layer_tag}_W13"]["w"],
+        "W13_b": params[f"{module_prefix}/~/{layer_tag}_W13"]["b"],
+        "norm1_scale": params[f"{module_prefix}/~/{layer_tag}_norm1"]["scale"],
+        "norm1_offset": params[f"{module_prefix}/~/{layer_tag}_norm1"]["offset"],
+        "norm2_scale": params[f"{module_prefix}/~/{layer_tag}_norm2"]["scale"],
+        "norm2_offset": params[f"{module_prefix}/~/{layer_tag}_norm2"]["offset"],
+        "norm3_scale": params[f"{module_prefix}/~/{layer_tag}_norm3"]["scale"],
+        "norm3_offset": params[f"{module_prefix}/~/{layer_tag}_norm3"]["offset"],
+        "dense_in_w": params[f"{module_prefix}/~/position_wise_feed_forward/~/{layer_tag}_dense_W_in"]["w"],
+        "dense_in_b": params[f"{module_prefix}/~/position_wise_feed_forward/~/{layer_tag}_dense_W_in"]["b"],
+        "dense_out_w": params[f"{module_prefix}/~/position_wise_feed_forward/~/{layer_tag}_dense_W_out"]["w"],
+        "dense_out_b": params[f"{module_prefix}/~/position_wise_feed_forward/~/{layer_tag}_dense_W_out"]["b"],
+    }
+
+
+def _dec_layer_forward(jax, jnp, h_V, h_E, mask_V, P, scale=30.0):
+    h_V_expand = jnp.tile(h_V[:, None, :], (1, h_E.shape[-2], 1))
+    h_EV = jnp.concatenate([h_V_expand, h_E], axis=-1)
+    h_message = _linear_lastdim(
+        jnp,
+        _gelu_exact(
+            jax,
+            _linear_lastdim(
+                jnp,
+                _gelu_exact(jax, _linear_lastdim(jnp, h_EV, P["W1_w"], P["W1_b"])),
+                P["W2_w"],
+                P["W2_b"],
+            ),
+        ),
+        P["W3_w"],
+        P["W3_b"],
+    )
+    dh = jnp.sum(h_message, axis=-2) / scale
+    h_V = _layer_norm_lastdim(jnp, h_V + dh, P["norm1_scale"], P["norm1_offset"], eps=1e-5)
+    dh2 = _positionwise_ff(jax, jnp, h_V, P["dense_in_w"], P["dense_in_b"], P["dense_out_w"], P["dense_out_b"])
+    h_V = _layer_norm_lastdim(jnp, h_V + dh2, P["norm2_scale"], P["norm2_offset"], eps=1e-5)
+    h_V = mask_V[:, None] * h_V
+    return h_V
+
+
+def _dec_params(params, layer_idx: int):
+    module_prefix = "protein_mpnn/~/dec_layer" if layer_idx == 0 else f"protein_mpnn/~/dec_layer_{layer_idx}"
+    layer_tag = f"dec{layer_idx}"
+    return {
+        "W1_w": params[f"{module_prefix}/~/{layer_tag}_W1"]["w"],
+        "W1_b": params[f"{module_prefix}/~/{layer_tag}_W1"]["b"],
+        "W2_w": params[f"{module_prefix}/~/{layer_tag}_W2"]["w"],
+        "W2_b": params[f"{module_prefix}/~/{layer_tag}_W2"]["b"],
+        "W3_w": params[f"{module_prefix}/~/{layer_tag}_W3"]["w"],
+        "W3_b": params[f"{module_prefix}/~/{layer_tag}_W3"]["b"],
+        "norm1_scale": params[f"{module_prefix}/~/{layer_tag}_norm1"]["scale"],
+        "norm1_offset": params[f"{module_prefix}/~/{layer_tag}_norm1"]["offset"],
+        "norm2_scale": params[f"{module_prefix}/~/{layer_tag}_norm2"]["scale"],
+        "norm2_offset": params[f"{module_prefix}/~/{layer_tag}_norm2"]["offset"],
+        "dense_in_w": params[f"{module_prefix}/~/position_wise_feed_forward/~/{layer_tag}_dense_W_in"]["w"],
+        "dense_in_b": params[f"{module_prefix}/~/position_wise_feed_forward/~/{layer_tag}_dense_W_in"]["b"],
+        "dense_out_w": params[f"{module_prefix}/~/position_wise_feed_forward/~/{layer_tag}_dense_W_out"]["w"],
+        "dense_out_b": params[f"{module_prefix}/~/position_wise_feed_forward/~/{layer_tag}_dense_W_out"]["b"],
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -234,6 +380,57 @@ def main() -> None:
     E_norm = _layer_norm_lastdim(jnp, E_emb, norm_scale, norm_offset, eps=1e-5)
     h_E0 = _linear_lastdim(jnp, E_norm, W_e_w, W_e_b)
 
+    # Encoder layer references (0..2)
+    enc_layers = {}
+    enc_outputs = {}
+    h_V_prev = jnp.zeros((h_E0.shape[0], h_E0.shape[-1]))
+    h_E_prev = h_E0
+    for layer_idx in range(3):
+        enc = _enc_params(params, layer_idx)
+        h_V_next, h_E_next = _enc_layer_forward(
+            jax,
+            jnp,
+            h_V_prev,
+            h_E_prev,
+            raw["raw_edge_idx"],
+            model._inputs["mask"],
+            raw["raw_mask_attend"],
+            enc,
+        )
+        enc_layers[layer_idx] = enc
+        enc_outputs[layer_idx] = {
+            "h_V_in": h_V_prev,
+            "h_E_in": h_E_prev,
+            "h_V_out": h_V_next,
+            "h_E_out": h_E_next,
+        }
+        h_V_prev, h_E_prev = h_V_next, h_E_next
+
+    enc0 = enc_layers[0]
+    h_V0 = enc_outputs[0]["h_V_in"]
+    h_V1 = enc_outputs[0]["h_V_out"]
+    h_E1 = enc_outputs[0]["h_E_out"]
+
+    # Unconditional decoder stack reference
+    dec_layers = {}
+    dec_outputs = {}
+    h_V_enc = enc_outputs[2]["h_V_out"]
+    h_E_enc = enc_outputs[2]["h_E_out"]
+    h_EX_encoder = _cat_neighbors_nodes(jnp, jnp.zeros_like(h_V_enc), h_E_enc, raw["raw_edge_idx"])
+    h_EXV_encoder = _cat_neighbors_nodes(jnp, h_V_enc, h_EX_encoder, raw["raw_edge_idx"])
+
+    h_V_dec_prev = h_V_enc
+    for layer_idx in range(3):
+        dec = _dec_params(params, layer_idx)
+        h_V_dec_next = _dec_layer_forward(jax, jnp, h_V_dec_prev, h_EXV_encoder, model._inputs["mask"], dec)
+        dec_layers[layer_idx] = dec
+        dec_outputs[layer_idx] = {"h_V_in": h_V_dec_prev, "h_V_out": h_V_dec_next}
+        h_V_dec_prev = h_V_dec_next
+
+    W_out_w = params["protein_mpnn/~/W_out"]["w"]
+    W_out_b = params["protein_mpnn/~/W_out"]["b"]
+    uncond_logits_internal = _linear_lastdim(jnp, h_V_dec_prev, W_out_w, W_out_b)
+
     data = {
         "inputs_X": np.asarray(model._inputs["X"]),
         "inputs_mask": np.asarray(model._inputs["mask"]),
@@ -270,12 +467,101 @@ def main() -> None:
         "raw_param_norm_offset": np.asarray(norm_offset),
         "raw_param_W_e_w": np.asarray(W_e_w),
         "raw_param_W_e_b": np.asarray(W_e_b),
+        "raw_param_W_out_w": np.asarray(W_out_w),
+        "raw_param_W_out_b": np.asarray(W_out_b),
         "raw_E_positional": np.asarray(E_positional),
         "raw_E_concat": np.asarray(E_concat),
         "raw_E_emb": np.asarray(E_emb),
         "raw_E_norm": np.asarray(E_norm),
         "raw_h_E0": np.asarray(h_E0),
+        "enc0_param_W1_w": np.asarray(enc0["W1_w"]),
+        "enc0_param_W1_b": np.asarray(enc0["W1_b"]),
+        "enc0_param_W2_w": np.asarray(enc0["W2_w"]),
+        "enc0_param_W2_b": np.asarray(enc0["W2_b"]),
+        "enc0_param_W3_w": np.asarray(enc0["W3_w"]),
+        "enc0_param_W3_b": np.asarray(enc0["W3_b"]),
+        "enc0_param_W11_w": np.asarray(enc0["W11_w"]),
+        "enc0_param_W11_b": np.asarray(enc0["W11_b"]),
+        "enc0_param_W12_w": np.asarray(enc0["W12_w"]),
+        "enc0_param_W12_b": np.asarray(enc0["W12_b"]),
+        "enc0_param_W13_w": np.asarray(enc0["W13_w"]),
+        "enc0_param_W13_b": np.asarray(enc0["W13_b"]),
+        "enc0_param_norm1_scale": np.asarray(enc0["norm1_scale"]),
+        "enc0_param_norm1_offset": np.asarray(enc0["norm1_offset"]),
+        "enc0_param_norm2_scale": np.asarray(enc0["norm2_scale"]),
+        "enc0_param_norm2_offset": np.asarray(enc0["norm2_offset"]),
+        "enc0_param_norm3_scale": np.asarray(enc0["norm3_scale"]),
+        "enc0_param_norm3_offset": np.asarray(enc0["norm3_offset"]),
+        "enc0_param_dense_in_w": np.asarray(enc0["dense_in_w"]),
+        "enc0_param_dense_in_b": np.asarray(enc0["dense_in_b"]),
+        "enc0_param_dense_out_w": np.asarray(enc0["dense_out_w"]),
+        "enc0_param_dense_out_b": np.asarray(enc0["dense_out_b"]),
+        "enc0_h_V0": np.asarray(h_V0),
+        "enc0_h_V1": np.asarray(h_V1),
+        "enc0_h_E0": np.asarray(h_E0),
+        "enc0_h_E1": np.asarray(h_E1),
+        "dec_uncond_h_V_enc": np.asarray(h_V_enc),
+        "dec_uncond_h_E_enc": np.asarray(h_E_enc),
+        "dec_uncond_h_EX_encoder": np.asarray(h_EX_encoder),
+        "dec_uncond_h_EXV_encoder": np.asarray(h_EXV_encoder),
+        "dec_uncond_logits_internal": np.asarray(uncond_logits_internal),
     }
+    for layer_idx in (1, 2):
+        enc = enc_layers[layer_idx]
+        out = enc_outputs[layer_idx]
+        data.update(
+            {
+                f"enc{layer_idx}_param_W1_w": np.asarray(enc["W1_w"]),
+                f"enc{layer_idx}_param_W1_b": np.asarray(enc["W1_b"]),
+                f"enc{layer_idx}_param_W2_w": np.asarray(enc["W2_w"]),
+                f"enc{layer_idx}_param_W2_b": np.asarray(enc["W2_b"]),
+                f"enc{layer_idx}_param_W3_w": np.asarray(enc["W3_w"]),
+                f"enc{layer_idx}_param_W3_b": np.asarray(enc["W3_b"]),
+                f"enc{layer_idx}_param_W11_w": np.asarray(enc["W11_w"]),
+                f"enc{layer_idx}_param_W11_b": np.asarray(enc["W11_b"]),
+                f"enc{layer_idx}_param_W12_w": np.asarray(enc["W12_w"]),
+                f"enc{layer_idx}_param_W12_b": np.asarray(enc["W12_b"]),
+                f"enc{layer_idx}_param_W13_w": np.asarray(enc["W13_w"]),
+                f"enc{layer_idx}_param_W13_b": np.asarray(enc["W13_b"]),
+                f"enc{layer_idx}_param_norm1_scale": np.asarray(enc["norm1_scale"]),
+                f"enc{layer_idx}_param_norm1_offset": np.asarray(enc["norm1_offset"]),
+                f"enc{layer_idx}_param_norm2_scale": np.asarray(enc["norm2_scale"]),
+                f"enc{layer_idx}_param_norm2_offset": np.asarray(enc["norm2_offset"]),
+                f"enc{layer_idx}_param_norm3_scale": np.asarray(enc["norm3_scale"]),
+                f"enc{layer_idx}_param_norm3_offset": np.asarray(enc["norm3_offset"]),
+                f"enc{layer_idx}_param_dense_in_w": np.asarray(enc["dense_in_w"]),
+                f"enc{layer_idx}_param_dense_in_b": np.asarray(enc["dense_in_b"]),
+                f"enc{layer_idx}_param_dense_out_w": np.asarray(enc["dense_out_w"]),
+                f"enc{layer_idx}_param_dense_out_b": np.asarray(enc["dense_out_b"]),
+                f"enc{layer_idx}_h_V0": np.asarray(out["h_V_in"]),
+                f"enc{layer_idx}_h_V1": np.asarray(out["h_V_out"]),
+                f"enc{layer_idx}_h_E0": np.asarray(out["h_E_in"]),
+                f"enc{layer_idx}_h_E1": np.asarray(out["h_E_out"]),
+            }
+        )
+    for layer_idx in (0, 1, 2):
+        dec = dec_layers[layer_idx]
+        out = dec_outputs[layer_idx]
+        data.update(
+            {
+                f"dec{layer_idx}_param_W1_w": np.asarray(dec["W1_w"]),
+                f"dec{layer_idx}_param_W1_b": np.asarray(dec["W1_b"]),
+                f"dec{layer_idx}_param_W2_w": np.asarray(dec["W2_w"]),
+                f"dec{layer_idx}_param_W2_b": np.asarray(dec["W2_b"]),
+                f"dec{layer_idx}_param_W3_w": np.asarray(dec["W3_w"]),
+                f"dec{layer_idx}_param_W3_b": np.asarray(dec["W3_b"]),
+                f"dec{layer_idx}_param_norm1_scale": np.asarray(dec["norm1_scale"]),
+                f"dec{layer_idx}_param_norm1_offset": np.asarray(dec["norm1_offset"]),
+                f"dec{layer_idx}_param_norm2_scale": np.asarray(dec["norm2_scale"]),
+                f"dec{layer_idx}_param_norm2_offset": np.asarray(dec["norm2_offset"]),
+                f"dec{layer_idx}_param_dense_in_w": np.asarray(dec["dense_in_w"]),
+                f"dec{layer_idx}_param_dense_in_b": np.asarray(dec["dense_in_b"]),
+                f"dec{layer_idx}_param_dense_out_w": np.asarray(dec["dense_out_w"]),
+                f"dec{layer_idx}_param_dense_out_b": np.asarray(dec["dense_out_b"]),
+                f"dec{layer_idx}_h_V0": np.asarray(out["h_V_in"]),
+                f"dec{layer_idx}_h_V1": np.asarray(out["h_V_out"]),
+            }
+        )
     np.savez(args.output_prefix.with_suffix(".npz"), **data)
 
     weight_path = _weight_file(args.model_name, args.weights)

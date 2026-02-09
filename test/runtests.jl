@@ -140,3 +140,155 @@ end
     h_E0_block = initial_edge_state(projected.E_norm, W_e_w, W_e_b)
     @test maximum(abs.(h_E0_block .- fixture["raw_h_E0"])) <= 3e-5
 end
+
+@testset "Encoder0 Parity" begin
+    fixture_path = joinpath(
+        pkgdir(ProteinMPNN),
+        "reference",
+        "baselines",
+        "1O91_chainA_seed0_batch2_temp0p1.npz",
+    )
+    fixture = load_baseline_npz(fixture_path)
+
+    h_V0 = fixture["enc0_h_V0"]
+    h_E0 = fixture["enc0_h_E0"]
+    E_idx = Int.(fixture["raw_edge_idx"]) .+ 1
+    mask_V = vec(Float32.(fixture["inputs_mask"]))
+    mask_attend = fixture["raw_mask_attend"]
+
+    dense = PositionWiseFFParams(
+        fixture["enc0_param_dense_in_w"],
+        vec(fixture["enc0_param_dense_in_b"]),
+        fixture["enc0_param_dense_out_w"],
+        vec(fixture["enc0_param_dense_out_b"]),
+    )
+
+    params = EncLayerParams(
+        fixture["enc0_param_W1_w"],
+        vec(fixture["enc0_param_W1_b"]),
+        fixture["enc0_param_W2_w"],
+        vec(fixture["enc0_param_W2_b"]),
+        fixture["enc0_param_W3_w"],
+        vec(fixture["enc0_param_W3_b"]),
+        fixture["enc0_param_W11_w"],
+        vec(fixture["enc0_param_W11_b"]),
+        fixture["enc0_param_W12_w"],
+        vec(fixture["enc0_param_W12_b"]),
+        fixture["enc0_param_W13_w"],
+        vec(fixture["enc0_param_W13_b"]),
+        vec(fixture["enc0_param_norm1_scale"]),
+        vec(fixture["enc0_param_norm1_offset"]),
+        vec(fixture["enc0_param_norm2_scale"]),
+        vec(fixture["enc0_param_norm2_offset"]),
+        vec(fixture["enc0_param_norm3_scale"]),
+        vec(fixture["enc0_param_norm3_offset"]),
+        dense,
+    )
+
+    out = enc_layer_forward(h_V0, h_E0, E_idx, mask_V, mask_attend, params; scale = 30.0)
+    @test maximum(abs.(out.h_V .- fixture["enc0_h_V1"])) <= 6e-5
+    @test maximum(abs.(out.h_E .- fixture["enc0_h_E1"])) <= 8e-5
+end
+
+@testset "Encoder Stack Parity" begin
+    fixture_path = joinpath(
+        pkgdir(ProteinMPNN),
+        "reference",
+        "baselines",
+        "1O91_chainA_seed0_batch2_temp0p1.npz",
+    )
+    fixture = load_baseline_npz(fixture_path)
+
+    function layer_params(idx::Int)
+        dense = PositionWiseFFParams(
+            fixture["enc$(idx)_param_dense_in_w"],
+            vec(fixture["enc$(idx)_param_dense_in_b"]),
+            fixture["enc$(idx)_param_dense_out_w"],
+            vec(fixture["enc$(idx)_param_dense_out_b"]),
+        )
+        return EncLayerParams(
+            fixture["enc$(idx)_param_W1_w"],
+            vec(fixture["enc$(idx)_param_W1_b"]),
+            fixture["enc$(idx)_param_W2_w"],
+            vec(fixture["enc$(idx)_param_W2_b"]),
+            fixture["enc$(idx)_param_W3_w"],
+            vec(fixture["enc$(idx)_param_W3_b"]),
+            fixture["enc$(idx)_param_W11_w"],
+            vec(fixture["enc$(idx)_param_W11_b"]),
+            fixture["enc$(idx)_param_W12_w"],
+            vec(fixture["enc$(idx)_param_W12_b"]),
+            fixture["enc$(idx)_param_W13_w"],
+            vec(fixture["enc$(idx)_param_W13_b"]),
+            vec(fixture["enc$(idx)_param_norm1_scale"]),
+            vec(fixture["enc$(idx)_param_norm1_offset"]),
+            vec(fixture["enc$(idx)_param_norm2_scale"]),
+            vec(fixture["enc$(idx)_param_norm2_offset"]),
+            vec(fixture["enc$(idx)_param_norm3_scale"]),
+            vec(fixture["enc$(idx)_param_norm3_offset"]),
+            dense,
+        )
+    end
+
+    layers = [layer_params(0), layer_params(1), layer_params(2)]
+    h_V0 = fixture["enc0_h_V0"]
+    h_E0 = fixture["enc0_h_E0"]
+    E_idx = Int.(fixture["raw_edge_idx"]) .+ 1
+    mask_V = vec(Float32.(fixture["inputs_mask"]))
+    mask_attend = fixture["raw_mask_attend"]
+
+    out = encoder_stack_forward(h_V0, h_E0, E_idx, mask_V, mask_attend, layers; scale = 30.0)
+    @test maximum(abs.(out.h_V_states[2] .- fixture["enc0_h_V1"])) <= 6e-5
+    @test maximum(abs.(out.h_E_states[2] .- fixture["enc0_h_E1"])) <= 8e-5
+    @test maximum(abs.(out.h_V_states[3] .- fixture["enc1_h_V1"])) <= 7e-5
+    @test maximum(abs.(out.h_E_states[3] .- fixture["enc1_h_E1"])) <= 1e-4
+    @test maximum(abs.(out.h_V_states[4] .- fixture["enc2_h_V1"])) <= 8e-5
+    @test maximum(abs.(out.h_E_states[4] .- fixture["enc2_h_E1"])) <= 1.2e-4
+end
+
+@testset "Decoder Unconditional Parity" begin
+    fixture_path = joinpath(
+        pkgdir(ProteinMPNN),
+        "reference",
+        "baselines",
+        "1O91_chainA_seed0_batch2_temp0p1.npz",
+    )
+    fixture = load_baseline_npz(fixture_path)
+
+    function dec_layer_params(idx::Int)
+        dense = PositionWiseFFParams(
+            fixture["dec$(idx)_param_dense_in_w"],
+            vec(fixture["dec$(idx)_param_dense_in_b"]),
+            fixture["dec$(idx)_param_dense_out_w"],
+            vec(fixture["dec$(idx)_param_dense_out_b"]),
+        )
+        return DecLayerParams(
+            fixture["dec$(idx)_param_W1_w"],
+            vec(fixture["dec$(idx)_param_W1_b"]),
+            fixture["dec$(idx)_param_W2_w"],
+            vec(fixture["dec$(idx)_param_W2_b"]),
+            fixture["dec$(idx)_param_W3_w"],
+            vec(fixture["dec$(idx)_param_W3_b"]),
+            vec(fixture["dec$(idx)_param_norm1_scale"]),
+            vec(fixture["dec$(idx)_param_norm1_offset"]),
+            vec(fixture["dec$(idx)_param_norm2_scale"]),
+            vec(fixture["dec$(idx)_param_norm2_offset"]),
+            dense,
+        )
+    end
+
+    dec_layers = [dec_layer_params(0), dec_layer_params(1), dec_layer_params(2)]
+    h_V_enc = fixture["dec_uncond_h_V_enc"]
+    h_E_enc = fixture["dec_uncond_h_E_enc"]
+    E_idx = Int.(fixture["raw_edge_idx"]) .+ 1
+    mask_V = vec(Float32.(fixture["inputs_mask"]))
+    W_out_w = fixture["raw_param_W_out_w"]
+    W_out_b = vec(fixture["raw_param_W_out_b"])
+
+    out = unconditional_decoder_forward(h_V_enc, h_E_enc, E_idx, mask_V, dec_layers, W_out_w, W_out_b; scale = 30.0)
+    @test maximum(abs.(out.h_EX_encoder .- fixture["dec_uncond_h_EX_encoder"])) <= 6e-5
+    @test maximum(abs.(out.h_EXV_encoder .- fixture["dec_uncond_h_EXV_encoder"])) <= 8e-5
+    @test maximum(abs.(out.h_V_states[2] .- fixture["dec0_h_V1"])) <= 8e-5
+    @test maximum(abs.(out.h_V_states[3] .- fixture["dec1_h_V1"])) <= 1e-4
+    @test maximum(abs.(out.h_V_states[4] .- fixture["dec2_h_V1"])) <= 1.2e-4
+    @test maximum(abs.(out.logits_internal .- fixture["dec_uncond_logits_internal"])) <= 1.5e-4
+end

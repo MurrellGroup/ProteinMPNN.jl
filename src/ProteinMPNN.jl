@@ -1,6 +1,7 @@
 module ProteinMPNN
 
 using NPZ
+using SpecialFunctions: erf
 
 export AF_ALPHABET, MPNN_ALPHABET
 export one_hot_aa, aa_convert, chain_index_from_lengths, make_bias, load_baseline_npz
@@ -9,6 +10,9 @@ export mask_attend_from_mask, autoregressive_masks
 export backbone_atoms_with_cb, rbf_encode, positional_buckets, positional_onehot, raw_edge_features
 export linear_lastdim, layernorm_lastdim
 export EdgeProjectionParams, project_edge_embeddings, initial_edge_state
+export PositionWiseFFParams, EncLayerParams, gelu_exact, gather_nodes_by_edge, cat_neighbors_nodes
+export positionwise_ff, enc_layer_forward, encoder_stack_forward
+export DecLayerParams, dec_layer_forward, unconditional_decoder_forward
 
 include("alphabet.jl")
 include("inputs.jl")
@@ -17,5 +21,7 @@ include("graph_utils.jl")
 include("features.jl")
 include("nn_ops.jl")
 include("model_blocks.jl")
+include("encoder.jl")
+include("decoder.jl")
 
 end # module ProteinMPNN
