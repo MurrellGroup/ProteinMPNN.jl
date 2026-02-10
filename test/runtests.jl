@@ -595,6 +595,58 @@ end
     @test argmax(view(s1, 1, 1:20)) == argmax(view(s2, 1, 1:20))
 end
 
+@testset "Julia Regression (No Python Runtime)" begin
+    fixture_path = joinpath(
+        pkgdir(ProteinMPNN),
+        "reference",
+        "baselines",
+        "1O91_chainA_seed0_batch2_temp0p1.npz",
+    )
+    fixture = load_baseline_npz(fixture_path)
+    params = params_from_fixture(fixture)
+    model = ProteinMPNNModel(params, :vanilla, "fixture", "", "", "", "", nothing)
+
+    pdb_path = joinpath(pkgdir(ProteinMPNN), "..", "ColabDesign", "mpnn", "pdb", "1O91.pdb")
+    prepared = prep_inputs(model; pdb_filename = pdb_path, chain = "A", ignore_missing = true)
+
+    # Case A: deterministic single-sample regression snapshot.
+    outA = sample_parallel(model; inputs = prepared, batch = 1, temperature = 0.1, rng = MersenneTwister(2026))
+    @test outA.seq[1] == "EKEAFLANLTTANPAVGTPIKFDSVTYNSGNVYDPATGIFTCKTPGLYEFSWNLNVYGGDLTVNLYLNDTALKTSSATNISGTLSSVSGSLTVELKVGDKVYLKIPSASANGLYASANTKSYFSGKLLKAL"
+    @test isapprox(outA.score[1], 0.772455f0; atol = 5f-6)
+    @test isapprox(outA.seqid[1], 0.41984734f0; atol = 5f-7)
+    @test isapprox(sum(abs.(outA.logits[1, :, 1:20])), 2883.0664f0; atol = 5f-3)
+
+    # Case B: rescore should preserve sampled sequence and only introduce tiny numeric changes.
+    outB0 = sample_parallel(model; inputs = prepared, batch = 1, temperature = 0.1, rescore = false, rng = MersenneTwister(2027))
+    outB1 = sample_parallel(model; inputs = prepared, batch = 1, temperature = 0.1, rescore = true, rng = MersenneTwister(2027))
+    @test outB0.seq[1] == outB1.seq[1]
+    @test abs(outB0.score[1] - outB1.score[1]) <= 1f-6
+    @test maximum(abs.(outB0.logits .- outB1.logits)) <= 1f-5
+
+    # Case C: scoring via sequence string and one-hot tensor should be equivalent.
+    sc_seq = score(model; inputs = prepared, seq = outA.seq[1], rng = MersenneTwister(11))
+    sc_S = score(model; inputs = prepared, S = outA.S[1, :, :], rng = MersenneTwister(11))
+    @test abs(sc_seq.score - sc_S.score) <= 1f-7
+    @test abs(sc_seq.seqid - sc_S.seqid) <= 1f-7
+    @test maximum(abs.(sc_seq.logits .- sc_S.logits)) <= 1f-7
+
+    # Case D: equivalent controls via kwargs vs prebuilt DesignSpec should match exactly.
+    ctrl = (; fixed = chainnums(1, 3; chain = "A"), tied = [[10, 20]], numbering = :chain, exclude_aa = "C")
+    outD1 = sample_parallel(model; inputs = prepared, batch = 1, temperature = 0.1, rng = MersenneTwister(99), ctrl...)
+    spec = make_design_spec(prepared; ctrl...)
+    outD2 = sample_parallel(model; inputs = prepared, batch = 1, temperature = 0.1, rng = MersenneTwister(99), design = spec)
+    @test outD1.seq[1] == outD2.seq[1]
+    @test abs(outD1.score[1] - outD2.score[1]) <= 1f-7
+    @test maximum(abs.(outD1.logits .- outD2.logits)) <= 1f-7
+
+    # Case E: joint API with a single target should agree with standard sampling.
+    outE1 = sample_parallel(model; inputs = prepared, batch = 1, temperature = 0.1, rng = MersenneTwister(313))
+    outE2 = sample_parallel_joint(model; inputs = [prepared], labels = ["x"], batch = 1, temperature = 0.1, rng = MersenneTwister(313))
+    @test outE1.seq[1] == outE2.per_target[1].seq[1]
+    @test abs(outE1.score[1] - outE2.per_target[1].score[1]) <= 1f-7
+    @test maximum(abs.(outE1.logits .- outE2.per_target[1].logits)) <= 1f-7
+end
+
 @testset "Zygote Forward Parity vs Fast Path" begin
     fixture_path = joinpath(
         pkgdir(ProteinMPNN),
