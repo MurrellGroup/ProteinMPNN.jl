@@ -3,6 +3,10 @@
     return reshape(scale, ntuple(i -> i == n ? length(scale) : 1, n))
 end
 
+@inline function _one_based_edge_index(E_idx::AbstractMatrix{<:Integer}, zero_based::Bool)
+    return zero_based ? (E_idx .+ one(eltype(E_idx))) : E_idx
+end
+
 @inline function gelu_zygote(x)
     one_x = one(x)
     half_x = one_x / (one_x + one_x)
@@ -50,7 +54,7 @@ function gather_nodes_by_edge_zygote(
     zero_based::Bool = false,
 )
     L, K = size(E_idx)
-    idx = zero_based ? Int.(E_idx) .+ 1 : Int.(E_idx)
+    idx = _one_based_edge_index(E_idx, zero_based)
     C = size(node_features, 2)
     gathered_flat = node_features[vec(idx), :]
     return reshape(gathered_flat, L, K, C)
@@ -103,7 +107,8 @@ function enc_layer_forward_zygote(
         params.W3_b,
     )
     h_message = h_message .* reshape(mask_attend, L, K, 1)
-    dh = dropdims(sum(h_message; dims = 2), dims = 2) ./ Float32(scale)
+    scale_t = convert(eltype(h_message), scale)
+    dh = dropdims(sum(h_message; dims = 2), dims = 2) ./ scale_t
     h_V1 = layernorm_lastdim_zygote(h_V .+ dh, params.norm1_scale, params.norm1_offset; eps = 1e-5)
 
     dh2 = positionwise_ff_zygote(h_V1, params.dense)
@@ -172,7 +177,8 @@ function dec_layer_forward_zygote(
         params.W3_b,
     )
 
-    dh = dropdims(sum(h_message; dims = 2), dims = 2) ./ Float32(scale)
+    scale_t = convert(eltype(h_message), scale)
+    dh = dropdims(sum(h_message; dims = 2), dims = 2) ./ scale_t
     h_V1 = layernorm_lastdim_zygote(h_V .+ dh, params.norm1_scale, params.norm1_offset; eps = 1e-5)
 
     dh2 = positionwise_ff_zygote(h_V1, params.dense)

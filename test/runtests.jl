@@ -679,6 +679,107 @@ end
     @test max_dec_h_V <= 3e-6
 end
 
+@testset "Zygote CUDA Smoke (Optional)" begin
+    cuda_pkg = Base.find_package("CUDA")
+    if cuda_pkg === nothing
+        @test true
+    else
+        @eval import CUDA
+        if !CUDA.functional()
+            @test true
+        else
+            CUDA.allowscalar(false)
+            try
+                Random.seed!(7)
+                L, K, D = 12, 6, 32
+                h_V = CUDA.cu(randn(Float32, L, D))
+                h_E = CUDA.cu(randn(Float32, L, K, D))
+                E_idx = CUDA.cu(Int32.(rand(1:L, L, K)))
+                mask_V = CUDA.cu(Float32.(rand(Float32, L) .> 0.1f0))
+                mask_attend = CUDA.cu(Float32.(rand(Float32, L, K) .> 0.2f0))
+
+                enc_dense = PositionWiseFFParams(
+                    CUDA.cu(randn(Float32, D, 4D)),
+                    CUDA.cu(randn(Float32, 4D)),
+                    CUDA.cu(randn(Float32, 4D, D)),
+                    CUDA.cu(randn(Float32, D)),
+                )
+                enc_params = EncLayerParams(
+                    CUDA.cu(randn(Float32, 3D, D)),
+                    CUDA.cu(randn(Float32, D)),
+                    CUDA.cu(randn(Float32, D, D)),
+                    CUDA.cu(randn(Float32, D)),
+                    CUDA.cu(randn(Float32, D, D)),
+                    CUDA.cu(randn(Float32, D)),
+                    CUDA.cu(randn(Float32, 3D, D)),
+                    CUDA.cu(randn(Float32, D)),
+                    CUDA.cu(randn(Float32, D, D)),
+                    CUDA.cu(randn(Float32, D)),
+                    CUDA.cu(randn(Float32, D, D)),
+                    CUDA.cu(randn(Float32, D)),
+                    CUDA.cu(randn(Float32, D)),
+                    CUDA.cu(randn(Float32, D)),
+                    CUDA.cu(randn(Float32, D)),
+                    CUDA.cu(randn(Float32, D)),
+                    CUDA.cu(randn(Float32, D)),
+                    CUDA.cu(randn(Float32, D)),
+                    enc_dense,
+                )
+                enc_out = enc_layer_forward_zygote(h_V, h_E, E_idx, mask_V, mask_attend, enc_params; scale = 30.0f0)
+                @test size(enc_out.h_V) == (L, D)
+                @test size(enc_out.h_E) == (L, K, D)
+
+                h_E_dec = CUDA.cu(randn(Float32, L, K, D))
+                dec_dense = PositionWiseFFParams(
+                    CUDA.cu(randn(Float32, D, 4D)),
+                    CUDA.cu(randn(Float32, 4D)),
+                    CUDA.cu(randn(Float32, 4D, D)),
+                    CUDA.cu(randn(Float32, D)),
+                )
+                dec_params = DecLayerParams(
+                    CUDA.cu(randn(Float32, 2D, D)),
+                    CUDA.cu(randn(Float32, D)),
+                    CUDA.cu(randn(Float32, D, D)),
+                    CUDA.cu(randn(Float32, D)),
+                    CUDA.cu(randn(Float32, D, D)),
+                    CUDA.cu(randn(Float32, D)),
+                    CUDA.cu(randn(Float32, D)),
+                    CUDA.cu(randn(Float32, D)),
+                    CUDA.cu(randn(Float32, D)),
+                    CUDA.cu(randn(Float32, D)),
+                    dec_dense,
+                )
+                dec_out = dec_layer_forward_zygote(h_V, h_E_dec, mask_V, dec_params; scale = 30.0f0)
+                @test size(dec_out) == (L, D)
+
+                loss_dec_W1(W1) = sum(dec_layer_forward_zygote(
+                    h_V,
+                    h_E_dec,
+                    mask_V,
+                    DecLayerParams(
+                        W1,
+                        dec_params.W1_b,
+                        dec_params.W2_w,
+                        dec_params.W2_b,
+                        dec_params.W3_w,
+                        dec_params.W3_b,
+                        dec_params.norm1_scale,
+                        dec_params.norm1_offset,
+                        dec_params.norm2_scale,
+                        dec_params.norm2_offset,
+                        dec_params.dense,
+                    );
+                    scale = 30.0f0,
+                ))
+                grad_W1 = Zygote.gradient(loss_dec_W1, dec_params.W1_w)[1]
+                @test size(grad_W1) == size(dec_params.W1_w)
+            finally
+                CUDA.allowscalar(true)
+            end
+        end
+    end
+end
+
 @testset "Zygote Backward Parity (JAX Reference)" begin
     fixture_path = joinpath(
         pkgdir(ProteinMPNN),
