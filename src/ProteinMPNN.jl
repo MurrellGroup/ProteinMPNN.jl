@@ -38,6 +38,7 @@ export gather_nodes_by_edge_zygote, cat_neighbors_nodes_zygote
 export positionwise_ff_zygote, enc_layer_forward_zygote, encoder_stack_forward_zygote
 export dec_layer_forward_zygote
 export ProteinMPNNModel, mk_mpnn_model
+export SamplingStepContext
 export sample_with_gumbel
 export sample_parallel
 export score, get_logits, get_unconditional_logits

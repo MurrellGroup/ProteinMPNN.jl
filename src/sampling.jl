@@ -15,6 +15,73 @@ end
     return t
 end
 
+struct SamplingStepContext{R<:AbstractRNG}
+    step::Int
+    position::Int
+    positions::Vector{Int}
+    logits_mpnn::Vector{Float32}
+    logits_af::Vector{Float32}
+    logits_mpnn_per_position::Matrix{Float32}
+    logits_af_per_position::Matrix{Float32}
+    temperature::Float32
+    tied::Bool
+    rng::R
+end
+
+@inline function _char_to_mpnn_index(aa::Char)
+    idx = findfirst(==(uppercase(aa)), MPNN_ALPHABET)
+    idx === nothing && throw(ArgumentError("unknown amino acid '$aa' returned by aa_selector"))
+    idx <= 20 || throw(ArgumentError("aa_selector returned '$aa' (index $idx), but only the 20 standard amino acids are allowed"))
+    return Int(idx)
+end
+
+@inline function _aa_choice_to_mpnn_index(choice)
+    if choice isa Integer
+        idx = Int(choice)
+        1 <= idx <= 20 || throw(ArgumentError("aa_selector integer output must be in 1:20, got $choice"))
+        return idx
+    elseif choice isa Char
+        return _char_to_mpnn_index(choice)
+    elseif choice isa Symbol
+        s = String(choice)
+        length(s) == 1 || throw(ArgumentError("aa_selector Symbol output must be one-letter amino acid code"))
+        return _char_to_mpnn_index(s[1])
+    elseif choice isa AbstractString
+        s = strip(String(choice))
+        length(s) == 1 || throw(ArgumentError("aa_selector string output must be one-letter amino acid code"))
+        return _char_to_mpnn_index(s[1])
+    else
+        throw(ArgumentError("unsupported aa_selector output type: $(typeof(choice)); expected Int(1:20), Char, Symbol, or one-letter String"))
+    end
+end
+
+@inline function _default_aa_index_from_logits(logits::AbstractVector{<:Real})
+    aa_idx = 1
+    best = Float32(logits[1])
+    @inbounds for a in 2:20
+        v = Float32(logits[a])
+        if v > best
+            best = v
+            aa_idx = a
+        end
+    end
+    return aa_idx
+end
+
+function _invoke_aa_selector(aa_selector::Function, ctx::SamplingStepContext)
+    if applicable(aa_selector, ctx.position, ctx.logits_af)
+        return aa_selector(ctx.position, ctx.logits_af)
+    elseif applicable(aa_selector, ctx)
+        return aa_selector(ctx)
+    end
+    throw(
+        ArgumentError(
+            "aa_selector must accept either (position::Int, logits_af::AbstractVector) " *
+            "or a single SamplingStepContext argument",
+        ),
+    )
+end
+
 function _encode_sampling_context(
     params::ProteinMPNNParams,
     X::AbstractArray{<:Real, 3},
@@ -193,6 +260,7 @@ function _sample_with_gumbel_from_context(
     temperature::Real = 0.1,
     bias::Union{Nothing, AbstractArray{<:Real, 2}} = nothing,
     gumbel_noise::Union{Nothing, AbstractArray{<:Real, 3}} = nothing,
+    aa_selector::Union{Nothing, Function} = nothing,
     rng::AbstractRNG = Random.default_rng(),
 )
     t = _as_order_matrix(decoding_order)
@@ -222,8 +290,12 @@ function _sample_with_gumbel_from_context(
     end
     t_temp = _validated_temperature(temperature)
     gbuf = zeros(Float32, G, 21)
-    logits_mean = zeros(Float32, 21)
+    logits_select_mean = zeros(Float32, 21)
+    logits_mpnn_mean = zeros(Float32, 21)
     inv_temp = 1f0 / t_temp
+    slot_of_g = Vector{Int}(undef, G)
+    active_positions = Vector{Int}(undef, G)
+    logits_mpnn_active = Matrix{Float32}(undef, G, 21)
 
     E_idx_t = Matrix{Int}(undef, G, K)
     mask_t = Vector{Float32}(undef, G)
@@ -251,6 +323,7 @@ function _sample_with_gumbel_from_context(
             pos = t_group[g]
             if pos <= 0
                 is_active[g] = false
+                slot_of_g[g] = 0
                 mask_t[g] = 0f0
                 for k in 1:K
                     E_idx_t[g, k] = 1
@@ -263,6 +336,8 @@ function _sample_with_gumbel_from_context(
             end
             is_active[g] = true
             active_count += 1
+            slot_of_g[g] = active_count
+            active_positions[active_count] = pos
             mask_t[g] = ctx.mask[pos]
             for k in 1:K
                 nbr = ctx.E_idx[pos, k]
@@ -345,35 +420,51 @@ function _sample_with_gumbel_from_context(
         if gumbel_noise === nothing
             _sample_gumbel!(rng, gbuf)
         end
-        fill!(logits_mean, 0f0)
+        fill!(logits_select_mean, 0f0)
+        fill!(logits_mpnn_mean, 0f0)
         @inbounds for g in 1:G
             is_active[g] || continue
+            slot = slot_of_g[g]
             pos = t_group[g]
             for a in 1:21
-                v = Float32(logits_t[g, a])
+                v_mpnn = Float32(logits_t[g, a])
                 if bias !== nothing
-                    v += Float32(bias[pos, a])
+                    v_mpnn += Float32(bias[pos, a])
                 end
-                v *= inv_temp
+                aa_selector !== nothing && (logits_mpnn_active[slot, a] = v_mpnn)
+                logits_mpnn_mean[a] += v_mpnn
+                v = v_mpnn * inv_temp
                 if gumbel_noise === nothing
                     v += gbuf[g, a]
                 else
                     v += Float32(gumbel_noise[step, g, a])
                 end
-                logits_mean[a] += v
+                logits_select_mean[a] += v
             end
         end
         @inbounds for a in 1:21
-            logits_mean[a] /= active_count
+            logits_select_mean[a] /= active_count
+            logits_mpnn_mean[a] /= active_count
         end
 
-        aa_idx = 1
-        best = logits_mean[1]
-        @inbounds for a in 2:20
-            if logits_mean[a] > best
-                best = logits_mean[a]
-                aa_idx = a
-            end
+        aa_idx = if aa_selector === nothing
+            _default_aa_index_from_logits(logits_select_mean)
+        else
+            pos_vec = collect(view(active_positions, 1:active_count))
+            mpnn_per_pos = copy(view(logits_mpnn_active, 1:active_count, :))
+            ctx_step = SamplingStepContext(
+                step,
+                pos_vec[1],
+                pos_vec,
+                copy(logits_mpnn_mean),
+                Vector{Float32}(aa_convert(logits_mpnn_mean; rev = true)),
+                mpnn_per_pos,
+                Matrix{Float32}(aa_convert(mpnn_per_pos; rev = true)),
+                t_temp,
+                active_count > 1,
+                rng,
+            )
+            _aa_choice_to_mpnn_index(_invoke_aa_selector(aa_selector, ctx_step))
         end
 
         @inbounds for g in 1:G
@@ -399,6 +490,7 @@ function sample_with_gumbel(
     temperature::Real = 0.1,
     bias::Union{Nothing, AbstractArray{<:Real, 2}} = nothing,
     gumbel_noise::Union{Nothing, AbstractArray{<:Real, 3}} = nothing,
+    aa_selector::Union{Nothing, Function} = nothing,
     rng::AbstractRNG = Random.default_rng(),
 )
     temp = _validated_temperature(temperature)
@@ -410,6 +502,7 @@ function sample_with_gumbel(
         temperature = temp,
         bias = bias,
         gumbel_noise = gumbel_noise,
+        aa_selector = aa_selector,
         rng = rng,
     )
 end
@@ -553,6 +646,7 @@ function sample_parallel(
     exclude_aa_chain::Union{Nothing, AbstractDict} = nothing,
     exclude_aa_pos::Union{Nothing, AbstractDict} = nothing,
     gumbel_noise::Union{Nothing, AbstractArray{<:Real, 4}} = nothing,
+    aa_selector::Union{Nothing, Function} = nothing,
     rng::AbstractRNG = Random.default_rng(),
 )
     prepared = _resolve_prepared_inputs(model, inputs)
@@ -644,6 +738,7 @@ function sample_parallel(
                     temperature = temp,
                     bias = bias_internal,
                     gumbel_noise = gumbel_b,
+                    aa_selector = aa_selector,
                     rng = MersenneTwister(rng_seeds[b]),
             )
             S_internal[b, :, :] .= out.S
@@ -666,6 +761,7 @@ function sample_parallel(
                     temperature = temp,
                     bias = bias_internal,
                     gumbel_noise = gumbel_b,
+                    aa_selector = aa_selector,
                     rng = rng,
             )
             S_internal[b, :, :] .= out.S

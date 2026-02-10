@@ -39,8 +39,13 @@ sample_parallel(model; inputs=nothing, batch=10, temperature=0.1, rescore=false,
                 bias=nothing, global_bias=nothing, chain_bias=nothing,
                 position_bias=nothing, exclude_aa=nothing,
                 exclude_aa_chain=nothing, exclude_aa_pos=nothing,
-                gumbel_noise=nothing, rng=Random.default_rng())
+                gumbel_noise=nothing, aa_selector=nothing, rng=Random.default_rng())
 ```
+
+`aa_selector` may be either:
+
+- `(position::Int, logits_af::AbstractVector) -> aa_choice`
+- `(ctx::SamplingStepContext) -> aa_choice`
 
 ```julia
 score(model; inputs=nothing, seq=nothing, S=nothing,

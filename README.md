@@ -66,6 +66,16 @@ logits = get_logits(model; seq = "ACDEFGHIKLMNPQRSTVWY")
 unconditional = get_unconditional_logits(model)
 ```
 
+Custom logits-to-AA control:
+
+```julia
+selector = (position, logits_af) -> AF_ALPHABET[argmax(view(logits_af, 1:20))]
+samples = sample_parallel(model; batch = 10, temperature = 0.1, aa_selector = selector)
+```
+
+You can also pass a richer callback `ctx::SamplingStepContext` for advanced
+policies (product-of-experts, top-k/nucleus, external model fusion).
+
 ### 4) Design controls
 
 ```julia

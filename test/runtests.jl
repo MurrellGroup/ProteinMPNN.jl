@@ -466,6 +466,90 @@ end
     @test_throws ArgumentError sample_parallel(model; batch = 1, temperature = NaN)
 end
 
+@testset "External AA Selector API" begin
+    fixture_path = joinpath(
+        pkgdir(ProteinMPNN),
+        "reference",
+        "baselines",
+        "1O91_chainA_seed0_batch2_temp0p1.npz",
+    )
+    fixture = load_baseline_npz(fixture_path)
+    params = params_from_fixture(fixture)
+    model = ProteinMPNNModel(params, :vanilla, "fixture", "", "", "", "", nothing)
+
+    pdb_path = joinpath(pkgdir(ProteinMPNN), "..", "ColabDesign", "mpnn", "pdb", "1O91.pdb")
+    prepared = prep_inputs(model; pdb_filename = pdb_path, chain = "A", ignore_missing = true)
+
+    order = Int.(fixture["sample_ctrl_order"]) .+ 1
+    order_m = ndims(order) == 1 ? reshape(order, :, 1) : order
+    gumbel_zeros = zeros(Float32, 1, size(order_m, 1), size(order_m, 2), 21)
+
+    # Two-argument callback API: (position, logits_af) -> AA choice.
+    seen_positions = Int[]
+    selector_basic = (pos, logits_af) -> begin
+        push!(seen_positions, pos)
+        return AF_ALPHABET[argmax(view(logits_af, 1:20))]
+    end
+    out_default = sample_parallel(
+        model;
+        inputs = prepared,
+        batch = 1,
+        temperature = 0.1,
+        decoding_order = order_m,
+        gumbel_noise = gumbel_zeros,
+        rng = MersenneTwister(123),
+    )
+    out_basic = sample_parallel(
+        model;
+        inputs = prepared,
+        batch = 1,
+        temperature = 0.1,
+        decoding_order = order_m,
+        gumbel_noise = gumbel_zeros,
+        aa_selector = selector_basic,
+        rng = MersenneTwister(123),
+    )
+    @test !isempty(seen_positions)
+    @test out_basic.seq[1] == out_default.seq[1]
+    @test maximum(abs.(out_basic.logits .- out_default.logits)) <= 1f-6
+
+    # Context callback API: (ctx::SamplingStepContext) -> AA choice.
+    selector_ctx = ctx -> begin
+        @test ctx isa SamplingStepContext
+        @test ctx.position == ctx.positions[1]
+        @test length(ctx.logits_af) == 21
+        @test size(ctx.logits_mpnn_per_position, 2) == 21
+        return 'G'
+    end
+    out_ctx = sample_parallel(
+        model;
+        inputs = prepared,
+        batch = 1,
+        temperature = 0.1,
+        decoding_order = order_m,
+        gumbel_noise = gumbel_zeros,
+        aa_selector = selector_ctx,
+        rng = MersenneTwister(321),
+    )
+    gly_col = ProteinMPNN.AF_AA_ORDER['G'] + 1
+    @inbounds for i in eachindex(prepared.mask)
+        prepared.mask[i] > 0f0 || continue
+        @test argmax(view(out_ctx.S, 1, i, 1:20)) == gly_col
+    end
+
+    bad_selector = (pos, logits_af) -> 0
+    @test_throws ArgumentError sample_parallel(
+        model;
+        inputs = prepared,
+        batch = 1,
+        temperature = 0.1,
+        decoding_order = order_m,
+        gumbel_noise = gumbel_zeros,
+        aa_selector = bad_selector,
+        rng = MersenneTwister(0),
+    )
+end
+
 @testset "High-Level score/get_logits" begin
     fixture_path = joinpath(
         pkgdir(ProteinMPNN),
