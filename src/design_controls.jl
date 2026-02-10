@@ -11,6 +11,57 @@ struct DesignSpec
     bias_af::Union{Nothing, Matrix{Float32}}
 end
 
+abstract type AbstractNumberSelector end
+
+struct PDBNumsSelector <: AbstractNumberSelector
+    start::String
+    stop::String
+    chain::Union{Nothing, String}
+end
+
+struct ChainNumsSelector <: AbstractNumberSelector
+    start::Int
+    stop::Int
+    chain::Union{Nothing, String}
+end
+
+struct GlobalNumsSelector <: AbstractNumberSelector
+    start::Int
+    stop::Int
+end
+
+@inline _as_label(x::Integer) = string(Int(x))
+@inline _as_label(x::AbstractString) = strip(String(x))
+
+@inline function _parse_intlike(x::Integer)
+    return Int(x)
+end
+
+@inline function _parse_intlike(x::AbstractString)
+    t = strip(String(x))
+    v = tryparse(Int, t)
+    v === nothing && throw(ArgumentError("expected integer-like value, got: $x"))
+    return v
+end
+
+function pdbnums(a, b = a; chain::Union{Nothing, AbstractString} = nothing)
+    return PDBNumsSelector(_as_label(a), _as_label(b), chain === nothing ? nothing : String(chain))
+end
+
+function chainnums(a, b = a; chain::Union{Nothing, AbstractString} = nothing)
+    if a isa AbstractString && occursin(r"[A-Za-z]", String(a))
+        throw(ArgumentError("chainnums does not accept insertion-code style labels like \"$a\""))
+    end
+    if b isa AbstractString && occursin(r"[A-Za-z]", String(b))
+        throw(ArgumentError("chainnums does not accept insertion-code style labels like \"$b\""))
+    end
+    return ChainNumsSelector(_parse_intlike(a), _parse_intlike(b), chain === nothing ? nothing : String(chain))
+end
+
+function globalnums(a, b = a)
+    return GlobalNumsSelector(_parse_intlike(a), _parse_intlike(b))
+end
+
 @inline function _normalize_chain_name(x)
     x === nothing && return ""
     s = String(x)
@@ -91,6 +142,11 @@ function _find_chain_pos(tbl::ResidueTable, ref)
     idxs = findall((tbl.chain .== ref.chain) .& (tbl.chain_pos .== ref.chain_pos))
     length(idxs) == 1 || throw(ArgumentError("chain position $(ref.chain):$(ref.chain_pos) not found uniquely"))
     return idxs[1]
+end
+
+@inline function _range_positions(i::Int, j::Int)
+    s = i <= j ? 1 : -1
+    return collect(i:s:j)
 end
 
 function _resolve_positions_from_string(
@@ -179,9 +235,38 @@ function resolve_positions(
     if selector === nothing
         return Int[]
     elseif selector isa Integer
-        return [Int(selector)]
+        if numbering == :global
+            return [Int(selector)]
+        end
+        return _resolve_positions_from_string(inputs, string(Int(selector)); numbering = numbering, default_chain = default_chain)
+    elseif selector isa AbstractRange{<:Integer}
+        if numbering == :global
+            return Int.(collect(selector))
+        end
+        a = first(selector)
+        b = last(selector)
+        spec = string(Int(a), "-", Int(b))
+        return _resolve_positions_from_string(inputs, spec; numbering = numbering, default_chain = default_chain)
     elseif selector isa AbstractVector{<:Integer}
-        return Int.(collect(selector))
+        if numbering == :global
+            return Int.(collect(selector))
+        end
+        out = Int[]
+        for x in selector
+            append!(out, resolve_positions(inputs, x; numbering = numbering, default_chain = default_chain))
+        end
+        return unique(out)
+    elseif selector isa PDBNumsSelector
+        c = selector.chain
+        a = c === nothing ? selector.start : string(c, selector.start)
+        b = c === nothing ? selector.stop : string(c, selector.stop)
+        return _resolve_positions_from_string(inputs, string(a, "-", b); numbering = :pdb, default_chain = default_chain)
+    elseif selector isa ChainNumsSelector
+        c = selector.chain === nothing ? (default_chain === nothing ? nothing : String(default_chain)) : selector.chain
+        c === nothing && throw(ArgumentError("chainnums requires chain=... unless default_chain is provided"))
+        return _resolve_positions_from_string(inputs, string(c, ":", selector.start, "-", c, ":", selector.stop); numbering = :chain, default_chain = c)
+    elseif selector isa GlobalNumsSelector
+        return _range_positions(selector.start, selector.stop)
     elseif selector isa AbstractString
         return _resolve_positions_from_string(inputs, selector; numbering = numbering, default_chain = default_chain)
     elseif selector isa AbstractVector
@@ -193,6 +278,78 @@ function resolve_positions(
     else
         throw(ArgumentError("unsupported selector type: $(typeof(selector))"))
     end
+end
+
+function redesignable_from_subseq(inputs::PreparedMPNNInputs, spec)
+    spec === nothing && return Int[]
+    tbl = residue_table(inputs)
+    L = length(inputs.S)
+    aa_chars = collect(AF_ALPHABET)
+    native = Vector{Char}(undef, L)
+    @inbounds for i in 1:L
+        native[i] = aa_chars[Int(inputs.S[i]) + 1]
+    end
+
+    chain_blocks = Vector{Tuple{String, Int, Int}}()
+    i = 1
+    while i <= L
+        c = tbl.chain[i]
+        j = i
+        while j <= L && tbl.chain[j] == c
+            j += 1
+        end
+        push!(chain_blocks, (c, i, j - 1))
+        i = j
+    end
+
+    function _find_motif_positions(seq::Vector{Char}, motif::String)
+        mchars = collect(uppercase(motif))
+        m = length(mchars)
+        m > 0 || return Int[]
+        out = Int[]
+        for i0 in 1:(length(seq) - m + 1)
+            ok = true
+            @inbounds for k in 1:m
+                if seq[i0 + k - 1] != mchars[k]
+                    ok = false
+                    break
+                end
+            end
+            ok && push!(out, i0:(i0 + m - 1)...)
+        end
+        return out
+    end
+
+    out = Int[]
+    if spec isa AbstractVector{<:AbstractString}
+        motifs = String.(spec)
+        for (_, s, e) in chain_blocks
+            seq = native[s:e]
+            for motif in motifs
+                local_hits = _find_motif_positions(seq, motif)
+                append!(out, (s - 1) .+ local_hits)
+            end
+        end
+    elseif spec isa AbstractVector
+        # Expect tuples: (chain_id, motif_or_motif_array)
+        for entry in spec
+            entry isa Tuple && length(entry) == 2 || throw(ArgumentError("redesign_subseq tuple entries must be (chain_id, motifs)"))
+            chain_id = String(entry[1])
+            motifs_raw = entry[2]
+            motifs = motifs_raw isa AbstractString ? [String(motifs_raw)] : String.(motifs_raw)
+            for (c, s, e) in chain_blocks
+                c == chain_id || continue
+                seq = native[s:e]
+                for motif in motifs
+                    local_hits = _find_motif_positions(seq, motif)
+                    append!(out, (s - 1) .+ local_hits)
+                end
+            end
+        end
+    else
+        throw(ArgumentError("redesign_subseq must be Vector{String} or Vector{Tuple{chain, motifs}}"))
+    end
+    return sort(unique(out))
 end
 
 @inline function _as_bias_vec21(v::AbstractVector{<:Real})
@@ -411,6 +568,7 @@ function make_design_spec(
     inputs::PreparedMPNNInputs;
     fixed = nothing,
     designable = nothing,
+    redesign_subseq = nothing,
     tied = nothing,
     numbering::Symbol = :pdb,
     bias::Union{Nothing, AbstractArray{<:Real, 2}} = nothing,
@@ -423,13 +581,24 @@ function make_design_spec(
 )
     L = length(inputs.S)
 
-    fixed_positions = if designable !== nothing
-        des = Set(resolve_positions(inputs, designable; numbering = numbering))
-        [i for i in 1:L if !(i in des)]
-    elseif fixed !== nothing
-        resolve_positions(inputs, fixed; numbering = numbering)
+    designable_set = Set{Int}()
+    if designable !== nothing
+        union!(designable_set, resolve_positions(inputs, designable; numbering = numbering))
+    end
+    if redesign_subseq !== nothing
+        union!(designable_set, redesignable_from_subseq(inputs, redesign_subseq))
+    end
+    fixed_from_selector = fixed === nothing ? Int[] : resolve_positions(inputs, fixed; numbering = numbering)
+
+    fixed_positions = if !isempty(designable_set)
+        [i for i in 1:L if !(i in designable_set)]
+    elseif !isempty(fixed_from_selector)
+        fixed_from_selector
     else
         copy(inputs.fix_pos)
+    end
+    if !isempty(fixed_from_selector)
+        fixed_positions = vcat(fixed_positions, fixed_from_selector)
     end
     fixed_positions = sort(unique(Int.(fixed_positions)))
 

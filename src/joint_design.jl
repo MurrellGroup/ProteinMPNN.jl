@@ -161,7 +161,7 @@ function sample_parallel_joint(
     inputs::AbstractVector{<:PreparedMPNNInputs},
     labels::Union{Nothing, AbstractVector{<:AbstractString}} = nothing,
     tied_groups = nothing,
-    numbering::Symbol = :pdb,
+    numbering::Symbol = :global,
     kwargs...,
 )
     joint = combine_prepared_inputs(inputs; labels = labels)

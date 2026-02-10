@@ -533,6 +533,7 @@ function sample_parallel(
     design::Union{Nothing, DesignSpec} = nothing,
     fixed = nothing,
     designable = nothing,
+    redesign_subseq = nothing,
     tied = nothing,
     numbering::Symbol = :pdb,
     bias::Union{Nothing, AbstractArray{<:Real}} = nothing,
@@ -560,7 +561,7 @@ function sample_parallel(
 
     use_control_spec = (
         design !== nothing ||
-        fixed !== nothing || designable !== nothing || tied !== nothing ||
+        fixed !== nothing || designable !== nothing || redesign_subseq !== nothing || tied !== nothing ||
         global_bias !== nothing || chain_bias !== nothing || position_bias !== nothing ||
         exclude_aa !== nothing || exclude_aa_chain !== nothing || exclude_aa_pos !== nothing
     )
@@ -571,6 +572,7 @@ function sample_parallel(
             prepared;
             fixed = fixed,
             designable = designable,
+            redesign_subseq = redesign_subseq,
             tied = tied,
             numbering = numbering,
             global_bias = global_bias,

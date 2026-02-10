@@ -13,6 +13,8 @@ export AF_ALPHABET, MPNN_ALPHABET
 export one_hot_aa, aa_convert, chain_index_from_lengths, make_bias, load_baseline_npz
 export ParsedProtein, PrepPosResult, PreparedPDB, PreparedMPNNInputs
 export ResidueTable, residue_table, resolve_positions
+export AbstractNumberSelector, PDBNumsSelector, ChainNumsSelector, GlobalNumsSelector
+export pdbnums, chainnums, globalnums, redesignable_from_subseq
 export DesignSpec, build_bias_matrix, parse_tied_groups, homooligomer_tie_groups
 export make_decoding_order, make_design_spec
 export JointPreparedInputs, combine_prepared_inputs, sample_parallel_joint

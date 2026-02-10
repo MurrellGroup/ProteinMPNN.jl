@@ -508,14 +508,27 @@ end
     tbl = residue_table(prepared)
     @test length(tbl.chain) == length(prepared.S)
     @test resolve_positions(prepared, "A:1-3"; numbering = :chain) == [1, 2, 3]
+    @test resolve_positions(prepared, 1:3; numbering = :chain, default_chain = "A") == [1, 2, 3]
+    @test resolve_positions(prepared, globalnums(1, 3)) == [1, 2, 3]
+    @test resolve_positions(prepared, chainnums(1, 3; chain = "A")) == [1, 2, 3]
+    @test_throws ArgumentError chainnums("100A", "112"; chain = "A")
     r1 = Int(prepared.pdb.idx.residue[1])
     i1 = Char(prepared.pdb.idx.icode[1])
     token1 = i1 == ' ' ? "A$(r1)" : "A$(r1)$(i1)"
     @test resolve_positions(prepared, token1; numbering = :pdb) == [1]
+    @test resolve_positions(prepared, pdbnums(string(r1), string(r1); chain = "A")) == [1]
+
+    aa_chars = collect(AF_ALPHABET)
+    motif = join(aa_chars[Int(prepared.S[i]) + 1] for i in 1:3)
+    sub_pos = redesignable_from_subseq(prepared, [motif])
+    @test sub_pos == [1, 2, 3]
+    sub_pos_chain = redesignable_from_subseq(prepared, [("A", [motif])])
+    @test sub_pos_chain == [1, 2, 3]
 
     spec = make_design_spec(
         prepared;
         fixed = [1],
+        redesign_subseq = [motif],
         tied = [[2, 3]],
         numbering = :global,
         global_bias = fill(0.05f0, 20),
