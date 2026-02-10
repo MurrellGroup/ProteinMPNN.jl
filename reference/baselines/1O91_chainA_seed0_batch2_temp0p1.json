@@ -5,7 +5,7 @@
   "jax_version": "0.9.0.1",
   "model_name": "v_48_020",
   "native_score": 1.6042051679787102,
-  "pdb_path": "/Users/benmurrell/JuliaM3/ProteinMPNNJuliaPort/ColabDesign/mpnn/pdb/1O91.pdb",
+  "pdb_path": "ColabDesign/mpnn/pdb/1O91.pdb",
   "sample_score": [
     0.7651813201989035,
     0.7773664489591301
@@ -21,6 +21,6 @@
   "seed": 0,
   "temperature": 0.1,
   "weights": "original",
-  "weights_path": "/Users/benmurrell/JuliaM3/ProteinMPNNJuliaPort/ColabDesign/colabdesign/mpnn/weights/v_48_020.pkl",
+  "weights_path": "ColabDesign/colabdesign/mpnn/weights/v_48_020.pkl",
   "weights_sha256": "993194d9cbe9334f6c2c81bddeb1404ea831711bca8e38b591b4116060484ac3"
 }

@@ -27,7 +27,7 @@ JAX ColabDesign implementation.
 
 ## Local reference setup
 
-From `/Users/benmurrell/JuliaM3/ProteinMPNNJuliaPort`:
+From the workspace root (the directory containing `ProteinMPNN.jl` and `ColabDesign`):
 
 ```bash
 /opt/homebrew/bin/python3.11 -m venv .venv311
@@ -38,8 +38,8 @@ pip install -e ./ColabDesign
 Generate a deterministic baseline artifact:
 
 ```bash
-source /Users/benmurrell/JuliaM3/ProteinMPNNJuliaPort/.venv311/bin/activate
-python /Users/benmurrell/JuliaM3/ProteinMPNNJuliaPort/ProteinMPNN.jl/reference/python/generate_colabdesign_baseline.py
+source .venv311/bin/activate
+python ProteinMPNN.jl/reference/python/generate_colabdesign_baseline.py
 ```
 
 Outputs are written to:
@@ -50,7 +50,7 @@ Outputs are written to:
 Run Julia tests:
 
 ```bash
-cd /Users/benmurrell/JuliaM3/ProteinMPNNJuliaPort/ProteinMPNN.jl
+cd ProteinMPNN.jl
 julia --project -e 'using Pkg; Pkg.test()'
 ```
 

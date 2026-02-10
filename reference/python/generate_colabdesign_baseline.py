@@ -303,13 +303,22 @@ def _dec_params(params, layer_idx: int):
 
 
 def main() -> None:
+    script_dir = Path(__file__).resolve().parent
+    package_root = script_dir.parent.parent
+    workspace_root = package_root.parent
+    default_pdb = workspace_root / "ColabDesign" / "mpnn" / "pdb" / "1O91.pdb"
+    default_output_prefix = (
+        package_root
+        / "reference"
+        / "baselines"
+        / "1O91_chainA_seed0_batch2_temp0p1"
+    )
+
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--pdb",
         type=Path,
-        default=Path(
-            "/Users/benmurrell/JuliaM3/ProteinMPNNJuliaPort/ColabDesign/mpnn/pdb/1O91.pdb"
-        ),
+        default=default_pdb,
     )
     parser.add_argument("--chain", default="A")
     parser.add_argument("--model-name", default="v_48_020")
@@ -320,9 +329,7 @@ def main() -> None:
     parser.add_argument(
         "--output-prefix",
         type=Path,
-        default=Path(
-            "/Users/benmurrell/JuliaM3/ProteinMPNNJuliaPort/ProteinMPNN.jl/reference/baselines/1O91_chainA_seed0_batch2_temp0p1"
-        ),
+        default=default_output_prefix,
     )
     args = parser.parse_args()
 
