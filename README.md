@@ -114,6 +114,58 @@ u_logits = get_unconditional_logits(mpnn_model)
 @show size(u_logits)
 ```
 
+Design-control API (Julia-native + Python-style selectors):
+
+```julia
+using ProteinMPNN
+
+mpnn_model = mk_mpnn_model()
+prep_inputs(mpnn_model; pdb_filename = "/abs/path/example.pdb", chain = "A", ignore_missing = true)
+
+# Build a design spec:
+# - fix residues by PDB numbering (supports insertion codes, e.g. A100A)
+# - tie residues by global positions
+# - apply global/per-chain/per-position bias + AA exclusions
+spec = make_design_spec(
+    mpnn_model.prepared_inputs;
+    fixed = "A10,A11,A100A",
+    numbering = :pdb,
+    tied = [[25, 40], [26, 41]],
+    global_bias = fill(0.0f0, 20),
+    chain_bias = Dict("A" => fill(0.2f0, 20)),
+    exclude_aa = "C",
+)
+
+out = sample_parallel(mpnn_model; design = spec, batch = 8, temperature = 0.1)
+```
+
+Residue selector numbering modes:
+
+- `numbering = :pdb`: PDB residue labels (e.g. `A100`, `A100A`, `A100B`, ranges like `A10-A20`)
+- `numbering = :chain`: per-chain raw numbering (e.g. `A:1-30`)
+- `numbering = :global`: concatenated global positions (1-based over all chains)
+
+Cross-target tied design (two independent structures):
+
+```julia
+using ProteinMPNN
+
+model = mk_mpnn_model()
+inp1 = prep_inputs(; pdb_filename = "/abs/path/state1.pdb", chain = "A")
+inp2 = prep_inputs(; pdb_filename = "/abs/path/state2.pdb", chain = "A")
+
+# Tie residue 35 in target 1 to residue 52 in target 2.
+joint = sample_parallel_joint(
+    model;
+    inputs = [inp1, inp2],
+    labels = ["state1", "state2"],
+    tied_groups = [[(1, 35), (2, 52)]],
+    numbering = :global,
+    batch = 4,
+    temperature = 0.1,
+)
+```
+
 Under the hood:
 
 - `load_safetensors(path)` reads safetensors files via `SafeTensors.jl`.

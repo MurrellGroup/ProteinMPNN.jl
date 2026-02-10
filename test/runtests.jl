@@ -491,6 +491,95 @@ end
     @test maximum(abs.(uncond_logits .- fixture["unconditional_logits"])) <= 2.5e-4
 end
 
+@testset "Design Controls UX" begin
+    fixture_path = joinpath(
+        pkgdir(ProteinMPNN),
+        "reference",
+        "baselines",
+        "1O91_chainA_seed0_batch2_temp0p1.npz",
+    )
+    fixture = load_baseline_npz(fixture_path)
+    params = params_from_fixture(fixture)
+    model = ProteinMPNNModel(params, :vanilla, "fixture", "", "", "", "", nothing)
+
+    pdb_path = joinpath(pkgdir(ProteinMPNN), "..", "ColabDesign", "mpnn", "pdb", "1O91.pdb")
+    prepared = prep_inputs(model; pdb_filename = pdb_path, chain = "A", ignore_missing = true)
+
+    tbl = residue_table(prepared)
+    @test length(tbl.chain) == length(prepared.S)
+    @test resolve_positions(prepared, "A:1-3"; numbering = :chain) == [1, 2, 3]
+    r1 = Int(prepared.pdb.idx.residue[1])
+    i1 = Char(prepared.pdb.idx.icode[1])
+    token1 = i1 == ' ' ? "A$(r1)" : "A$(r1)$(i1)"
+    @test resolve_positions(prepared, token1; numbering = :pdb) == [1]
+
+    spec = make_design_spec(
+        prepared;
+        fixed = [1],
+        tied = [[2, 3]],
+        numbering = :global,
+        global_bias = fill(0.05f0, 20),
+        exclude_aa = "C",
+    )
+    @test 1 in spec.fixed_positions
+    @test length(spec.tied_groups) == 1
+    @test sort(spec.tied_groups[1]) == [2, 3]
+    c_col = ProteinMPNN.AF_AA_ORDER['C'] + 1
+    @test minimum(spec.bias_af[:, c_col]) < -1f5
+
+    order = make_decoding_order(
+        prepared;
+        fixed_positions = spec.fixed_positions,
+        tied_groups = spec.tied_groups,
+        rng = MersenneTwister(0),
+    )
+    @test maximum(order) == length(prepared.S)
+    @test size(order, 2) >= 2
+    tied_row = findfirst(i -> sort(filter(>(0), vec(order[i, :]))) == [2, 3], axes(order, 1))
+    @test tied_row !== nothing
+
+    out = sample_parallel(
+        model;
+        inputs = prepared,
+        batch = 1,
+        design = spec,
+        temperature = 0.1,
+        rng = MersenneTwister(1),
+    )
+    s = out.S[1, :, :]
+    @test argmax(view(s, 1, 1:20)) == Int(prepared.S[1]) + 1
+    @test argmax(view(s, 2, 1:20)) == argmax(view(s, 3, 1:20))
+end
+
+@testset "Joint Cross-Target Ties" begin
+    fixture_path = joinpath(
+        pkgdir(ProteinMPNN),
+        "reference",
+        "baselines",
+        "1O91_chainA_seed0_batch2_temp0p1.npz",
+    )
+    fixture = load_baseline_npz(fixture_path)
+    params = params_from_fixture(fixture)
+    model = ProteinMPNNModel(params, :vanilla, "fixture", "", "", "", "", nothing)
+
+    pdb_path = joinpath(pkgdir(ProteinMPNN), "..", "ColabDesign", "mpnn", "pdb", "1O91.pdb")
+    inp1 = prep_inputs(; pdb_filename = pdb_path, chain = "A", ignore_missing = true)
+    inp2 = prep_inputs(; pdb_filename = pdb_path, chain = "A", ignore_missing = true)
+
+    out = sample_parallel_joint(
+        model;
+        inputs = [inp1, inp2],
+        labels = ["state1", "state2"],
+        tied_groups = [[(1, 1), (2, 1)]],
+        batch = 1,
+        temperature = 0.1,
+        rng = MersenneTwister(2),
+    )
+    s1 = out.per_target[1].S[1, :, :]
+    s2 = out.per_target[2].S[1, :, :]
+    @test argmax(view(s1, 1, 1:20)) == argmax(view(s2, 1, 1:20))
+end
+
 @testset "Zygote Forward Parity vs Fast Path" begin
     fixture_path = joinpath(
         pkgdir(ProteinMPNN),

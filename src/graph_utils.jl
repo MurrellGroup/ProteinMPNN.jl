@@ -11,14 +11,49 @@ function gather_2d_by_neighbors(mat::AbstractMatrix, neighbors::AbstractMatrix{<
 end
 
 function get_ar_mask(order::AbstractArray{<:Integer})
-    ord = vec(Int.(order))
-    L = length(ord)
-    tri = zeros(Float32, L, L)
-    @inbounds for i in 2:L, j in 1:(i - 1)
-        tri[i, j] = 1f0
+    ord = Int.(order)
+    if ndims(ord) == 1 && minimum(ord) == 0
+        # Backward compatibility with 0-based decoding orders from Python fixtures.
+        ord = ord .+ 1
+    elseif ndims(ord) > 1 && size(ord, 2) == 1 && minimum(ord) == 0
+        # Same compatibility path when the order is provided as an (L,1) matrix.
+        ord = ord .+ 1
     end
-    idx = sortperm(ord)
-    return tri[idx, idx]
+
+    max_pos = if ndims(ord) == 1
+        maximum(ord)
+    else
+        posvals = ord[ord .> 0]
+        isempty(posvals) && throw(ArgumentError("decoding order must contain positive residue indices"))
+        maximum(posvals)
+    end
+    max_pos > 0 || throw(ArgumentError("decoding order must contain positive residue indices"))
+    L = Int(max_pos)
+
+    rank = fill(typemax(Int), L)
+    if ndims(ord) == 1
+        length(ord) == L || throw(ArgumentError("decoding order vector must contain each position exactly once"))
+        @inbounds for step in eachindex(ord)
+            pos = ord[step]
+            1 <= pos <= L || throw(ArgumentError("decoding order index out of bounds: $pos"))
+            rank[pos] = step
+        end
+    else
+        @inbounds for step in axes(ord, 1), col in axes(ord, 2)
+            pos = ord[step, col]
+            pos <= 0 && continue
+            1 <= pos <= L || throw(ArgumentError("decoding order index out of bounds: $pos"))
+            rank[pos] = min(rank[pos], Int(step))
+        end
+    end
+
+    any(==(typemax(Int)), rank) && throw(ArgumentError("decoding order must reference every residue position at least once"))
+
+    ar = zeros(Float32, L, L)
+    @inbounds for i in 1:L, j in 1:L
+        ar[i, j] = rank[j] < rank[i] ? 1f0 : 0f0
+    end
+    return ar
 end
 
 function pairwise_distances(

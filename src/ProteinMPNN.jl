@@ -11,7 +11,11 @@ using Statistics: mean
 
 export AF_ALPHABET, MPNN_ALPHABET
 export one_hot_aa, aa_convert, chain_index_from_lengths, make_bias, load_baseline_npz
-export ParsedProtein, PreparedPDB, PreparedMPNNInputs
+export ParsedProtein, PrepPosResult, PreparedPDB, PreparedMPNNInputs
+export ResidueTable, residue_table, resolve_positions
+export DesignSpec, build_bias_matrix, parse_tied_groups, homooligomer_tie_groups
+export make_decoding_order, make_design_spec
+export JointPreparedInputs, combine_prepared_inputs, sample_parallel_joint
 export pdb_to_string, from_pdb_string, prep_pdb, prep_pos, prep_inputs
 export DEFAULT_HF_REPO_ID, DEFAULT_HF_REVISION
 export weight_filename, hf_weight_path, list_hf_weight_files
@@ -39,6 +43,7 @@ export score, get_logits, get_unconditional_logits
 include("alphabet.jl")
 include("inputs.jl")
 include("pdb_prep.jl")
+include("design_controls.jl")
 include("baseline_io.jl")
 include("weights_hf.jl")
 include("safetensors_io.jl")
@@ -52,5 +57,6 @@ include("model.jl")
 include("model_api.jl")
 include("ad_zygote.jl")
 include("sampling.jl")
+include("joint_design.jl")
 
 end # module ProteinMPNN

@@ -20,7 +20,7 @@ function embed_tokens(S::AbstractArray, W_s::AbstractMatrix{<:Real})
     return linear_lastdim(x, W_s, nothing)
 end
 
-function _enc_layer_from_fixture(fixture::Dict{String, Any}, idx::Int)
+function _enc_layer_from_fixture(fixture::AbstractDict{String, V}, idx::Int) where {V}
     dense = PositionWiseFFParams(
         Float32.(fixture["enc$(idx)_param_dense_in_w"]),
         Float32.(vec(fixture["enc$(idx)_param_dense_in_b"])),
@@ -50,7 +50,7 @@ function _enc_layer_from_fixture(fixture::Dict{String, Any}, idx::Int)
     )
 end
 
-function _dec_layer_from_fixture(fixture::Dict{String, Any}, idx::Int)
+function _dec_layer_from_fixture(fixture::AbstractDict{String, V}, idx::Int) where {V}
     dense = PositionWiseFFParams(
         Float32.(fixture["dec$(idx)_param_dense_in_w"]),
         Float32.(vec(fixture["dec$(idx)_param_dense_in_b"])),
@@ -72,7 +72,7 @@ function _dec_layer_from_fixture(fixture::Dict{String, Any}, idx::Int)
     )
 end
 
-function params_from_fixture(fixture::Dict{String, Any})
+function params_from_fixture(fixture::AbstractDict{String, V}) where {V}
     edge_projection = EdgeProjectionParams(
         Float32.(fixture["raw_param_pos_w"]),
         Float32.(vec(fixture["raw_param_pos_b"])),

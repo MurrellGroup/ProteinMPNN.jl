@@ -233,12 +233,28 @@ function _sample_with_gumbel_from_context(
     h_V1 = Matrix{Float32}(undef, G, D)
     ff_hidden = Matrix{Float32}(undef, G, size(params.dec_layers[1].dense.W_in_w, 2))
     ff_out = Matrix{Float32}(undef, G, D)
+    is_active = Vector{Bool}(undef, G)
 
     for step in 1:size(t, 1)
         t_group = @view t[step, :]
+        active_count = 0
 
         @inbounds for g in 1:G
             pos = t_group[g]
+            if pos <= 0
+                is_active[g] = false
+                mask_t[g] = 0f0
+                for k in 1:K
+                    E_idx_t[g, k] = 1
+                    mask_bw_t[g, k] = 0f0
+                    for c in 1:(2D)
+                        h_ES_t[g, k, c] = 0f0
+                    end
+                end
+                continue
+            end
+            is_active[g] = true
+            active_count += 1
             mask_t[g] = ctx.mask[pos]
             for k in 1:K
                 nbr = ctx.E_idx[pos, k]
@@ -255,6 +271,15 @@ function _sample_with_gumbel_from_context(
             h_V_l = h_V_layers[l]
 
             @inbounds for g in 1:G
+                if !is_active[g]
+                    for c in 1:D
+                        h_V_prev_t[g, c] = 0f0
+                    end
+                    for k in 1:K, c in 1:(3D)
+                        h_ESV_t[g, k, c] = 0f0
+                    end
+                    continue
+                end
                 pos = t_group[g]
                 for c in 1:D
                     h_V_prev_t[g, c] = h_V_l[pos, c]
@@ -290,6 +315,7 @@ function _sample_with_gumbel_from_context(
             )
 
             @inbounds for g in 1:G
+                is_active[g] || continue
                 pos = t_group[g]
                 for c in 1:D
                     h_V_layers[l + 1][pos, c] = h_V_t[g, c]
@@ -299,17 +325,21 @@ function _sample_with_gumbel_from_context(
 
         _linear_lastdim_inplace!(logits_t, h_V_t, params.W_out_w, params.W_out_b)
         @inbounds for g in 1:G
+            is_active[g] || continue
             pos = t_group[g]
             for a in 1:21
                 logits_out[pos, a] = logits_t[g, a]
             end
         end
 
+        active_count > 0 || continue
+
         if gumbel_noise === nothing
             _sample_gumbel!(rng, gbuf)
         end
         fill!(logits_mean, 0f0)
         @inbounds for g in 1:G
+            is_active[g] || continue
             pos = t_group[g]
             for a in 1:21
                 v = Float32(logits_t[g, a])
@@ -326,7 +356,7 @@ function _sample_with_gumbel_from_context(
             end
         end
         @inbounds for a in 1:21
-            logits_mean[a] /= G
+            logits_mean[a] /= active_count
         end
 
         aa_idx = 1
@@ -339,6 +369,7 @@ function _sample_with_gumbel_from_context(
         end
 
         @inbounds for g in 1:G
+            is_active[g] || continue
             pos = t_group[g]
             S_out[pos, aa_idx] = 1f0
             for d in 1:D
@@ -381,49 +412,40 @@ end
     return permutedims(reshape(v, c, r), (2, 1))
 end
 
-function _default_decoding_order(inputs::PreparedMPNNInputs, rng::AbstractRNG)
-    L = length(inputs.mask)
-    randn = rand(rng, Float32, L)
-    @inbounds for i in 1:L
-        if inputs.mask[i] <= 0f0
-            randn[i] += 1f0
-        end
-    end
-    @inbounds for p in inputs.fix_pos
-        1 <= p <= L || throw(ArgumentError("fix_pos index $p out of bounds for length $L"))
-        randn[p] -= 1f0
-    end
-
-    if inputs.tied_lengths
-        copies = length(inputs.lengths)
-        copies > 0 || throw(ArgumentError("tied-length inputs must have at least one chain"))
-        len0 = inputs.lengths[1]
-        all(==(len0), inputs.lengths) || throw(ArgumentError("tied-length decoding requires equal chain lengths"))
-        randn_rm = _reshape_row_major(randn, copies, len0)
-        order_tied = sortperm(vec(mean(randn_rm; dims = 1)))
-
-        idx_grid = permutedims(_reshape_row_major(collect(1:(copies * len0)), copies, len0), (2, 1))
-        return idx_grid[order_tied, :]
-    end
-
-    return reshape(sortperm(randn), :, 1)
+function _default_decoding_order(
+    inputs::PreparedMPNNInputs,
+    rng::AbstractRNG;
+    fixed_positions::AbstractVector{<:Integer} = inputs.fix_pos,
+    tied_groups::AbstractVector{<:AbstractVector{<:Integer}} = homooligomer_tie_groups(inputs),
+)
+    return make_decoding_order(
+        inputs;
+        fixed_positions = fixed_positions,
+        tied_groups = tied_groups,
+        rng = rng,
+    )
 end
 
-function _mask_for_scoring(inputs::PreparedMPNNInputs)
+function _mask_for_scoring(inputs::PreparedMPNNInputs; fixed_positions::AbstractVector{<:Integer} = inputs.fix_pos)
     m = copy(Float32.(inputs.mask))
-    @inbounds for p in inputs.fix_pos
+    @inbounds for p in fixed_positions
         1 <= p <= length(m) || continue
         m[p] = 0f0
     end
     return m
 end
 
-function _score_and_seqid(logits_af::AbstractArray{<:Real, 3}, S_af::AbstractArray{<:Real, 3}, inputs::PreparedMPNNInputs)
+function _score_and_seqid(
+    logits_af::AbstractArray{<:Real, 3},
+    S_af::AbstractArray{<:Real, 3},
+    inputs::PreparedMPNNInputs;
+    fixed_positions::AbstractVector{<:Integer} = inputs.fix_pos,
+)
     B, L, C = size(logits_af)
     C == 21 || throw(ArgumentError("logits last dimension must be 21"))
     size(S_af) == size(logits_af) || throw(ArgumentError("S/logits size mismatch"))
 
-    mask = _mask_for_scoring(inputs)
+    mask = _mask_for_scoring(inputs; fixed_positions = fixed_positions)
     denom = sum(mask) + 1f-8
     score = zeros(Float32, B)
     seqid = zeros(Float32, B)
@@ -508,7 +530,18 @@ function sample_parallel(
     temperature::Real = 0.1,
     rescore::Bool = false,
     decoding_order::Union{Nothing, AbstractArray{<:Integer}} = nothing,
+    design::Union{Nothing, DesignSpec} = nothing,
+    fixed = nothing,
+    designable = nothing,
+    tied = nothing,
+    numbering::Symbol = :pdb,
     bias::Union{Nothing, AbstractArray{<:Real}} = nothing,
+    global_bias::Union{Nothing, AbstractVector{<:Real}} = nothing,
+    chain_bias::Union{Nothing, AbstractDict} = nothing,
+    position_bias::Union{Nothing, AbstractArray{<:Real, 2}} = nothing,
+    exclude_aa = nothing,
+    exclude_aa_chain::Union{Nothing, AbstractDict} = nothing,
+    exclude_aa_pos::Union{Nothing, AbstractDict} = nothing,
     gumbel_noise::Union{Nothing, AbstractArray{<:Real, 4}} = nothing,
     rng::AbstractRNG = Random.default_rng(),
 )
@@ -525,7 +558,39 @@ function sample_parallel(
     logits_internal = zeros(Float32, B, L, 21)
     orders = Vector{Matrix{Int}}(undef, B)
 
-    bias_af = bias === nothing ? prepared.bias : Float32.(bias)
+    use_control_spec = (
+        design !== nothing ||
+        fixed !== nothing || designable !== nothing || tied !== nothing ||
+        global_bias !== nothing || chain_bias !== nothing || position_bias !== nothing ||
+        exclude_aa !== nothing || exclude_aa_chain !== nothing || exclude_aa_pos !== nothing
+    )
+    design_spec = if design !== nothing
+        design
+    elseif use_control_spec
+        make_design_spec(
+            prepared;
+            fixed = fixed,
+            designable = designable,
+            tied = tied,
+            numbering = numbering,
+            global_bias = global_bias,
+            chain_bias = chain_bias,
+            position_bias = position_bias,
+            exclude_aa = exclude_aa,
+            exclude_aa_chain = exclude_aa_chain,
+            exclude_aa_pos = exclude_aa_pos,
+        )
+    else
+        nothing
+    end
+
+    bias_af = if bias !== nothing
+        Float32.(bias)
+    elseif design_spec !== nothing && design_spec.bias_af !== nothing
+        design_spec.bias_af
+    else
+        prepared.bias
+    end
     size(bias_af, 1) == L || throw(ArgumentError("bias must have L rows"))
     size(bias_af, 2) in (20, 21) || throw(ArgumentError("bias must have 20 or 21 columns"))
     bias_internal = aa_convert(bias_af)
@@ -538,11 +603,18 @@ function sample_parallel(
     )
 
     fixed_order = decoding_order === nothing ? nothing : _as_order_matrix(decoding_order)
+    fixed_positions = design_spec === nothing ? prepared.fix_pos : design_spec.fixed_positions
+    tied_groups = design_spec === nothing ? homooligomer_tie_groups(prepared) : design_spec.tied_groups
     if Threads.nthreads() > 1 && B > 1
         order_inputs = Vector{Matrix{Int}}(undef, B)
         if fixed_order === nothing
             for b in 1:B
-                order_inputs[b] = _default_decoding_order(prepared, rng)
+                order_inputs[b] = _default_decoding_order(
+                    prepared,
+                    rng;
+                    fixed_positions = fixed_positions,
+                    tied_groups = tied_groups,
+                )
             end
         else
             for b in 1:B
@@ -568,7 +640,12 @@ function sample_parallel(
         end
     else
         for b in 1:B
-            order_b = fixed_order === nothing ? _default_decoding_order(prepared, rng) : fixed_order
+            order_b = fixed_order === nothing ? _default_decoding_order(
+                prepared,
+                rng;
+                fixed_positions = fixed_positions,
+                tied_groups = tied_groups,
+            ) : fixed_order
             gumbel_b = gumbel_noise === nothing ? nothing : view(gumbel_noise, b, :, :, :)
             out = _sample_with_gumbel_from_context(
                 model.params,
@@ -628,7 +705,7 @@ function sample_parallel(
     end
 
     seq = _seq_strings(S_af, prepared.lengths, prepared.tied_lengths)
-    score, seqid = _score_and_seqid(logits_af, S_af, prepared)
+    score, seqid = _score_and_seqid(logits_af, S_af, prepared; fixed_positions = fixed_positions)
     return (
         S = S_af,
         logits = logits_af,
@@ -640,10 +717,14 @@ function sample_parallel(
     )
 end
 
-function _entropy_score(logits_af::AbstractMatrix{<:Real}, inputs::PreparedMPNNInputs)
+function _entropy_score(
+    logits_af::AbstractMatrix{<:Real},
+    inputs::PreparedMPNNInputs;
+    fixed_positions::AbstractVector{<:Integer} = inputs.fix_pos,
+)
     L, C = size(logits_af)
     C == 21 || throw(ArgumentError("logits last dimension must be 21"))
-    mask = _mask_for_scoring(inputs)
+    mask = _mask_for_scoring(inputs; fixed_positions = fixed_positions)
     denom = sum(mask) + 1f-8
     acc = 0f0
 

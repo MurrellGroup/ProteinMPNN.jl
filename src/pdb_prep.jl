@@ -3,81 +3,189 @@ struct ParsedProtein
     atom_mask::Array{Float32, 2}
     aatype::Vector{Int32}
     residue_index::Vector{Int32}
+    insertion_code::Vector{Char}
     b_factors::Array{Float32, 2}
 end
 
-function prep_pos(pos::AbstractString; residue, chain)
+struct PrepPosResult
+    residue::Vector{Union{Nothing, Int}}
+    chain::Vector{Char}
+    length::Vector{Int}
+    pos::Vector{Int}
+end
+
+@inline function _as_chain_char(x)
+    x === nothing && return ' '
+    x isa Char && return x
+    s = String(x)
+    isempty(s) && return ' '
+    return s[1]
+end
+
+@inline function _parse_pdb_label(token::AbstractString, default_chain::Char)
+    m = match(r"^([A-Za-z]?)(-?\d+)([A-Za-z]?)$", strip(String(token)))
+    m === nothing && throw(ArgumentError("invalid residue token: $token"))
+    c = isempty(m.captures[1]) ? default_chain : m.captures[1][1]
+    res = parse(Int, m.captures[2])
+    ins = isempty(m.captures[3]) ? ' ' : m.captures[3][1]
+    return (chain = c, residue = res, icode = ins)
+end
+
+@inline function _find_unique_pdb_index(
+    residue_arr::AbstractVector{<:Integer},
+    chain_arr::AbstractVector{Char},
+    icode_arr::AbstractVector{Char},
+    ref,
+)
+    idxs = findall(
+        (residue_arr .== ref.residue) .&
+        (chain_arr .== ref.chain) .&
+        (icode_arr .== ref.icode),
+    )
+    if length(idxs) != 1
+        icode_s = ref.icode == ' ' ? "" : String(ref.icode)
+        throw(ArgumentError("position $(ref.chain)$(ref.residue)$(icode_s) not found uniquely"))
+    end
+    return idxs[1]
+end
+
+function prep_pos(
+    pos::AbstractString;
+    residue,
+    chain,
+    icode = fill(' ', length(residue)),
+    chain_pos = nothing,
+    numbering::Symbol = :pdb,
+)
     residue_set = Union{Nothing, Int}[]
     chain_set = Char[]
-    len_set = Any[]
+    icode_set = Char[]
+    entry_segment = Int[]
+    segment_lengths = Int[]
+    numbering in (:pdb, :chain) || throw(ArgumentError("numbering must be :pdb or :chain"))
+
+    default_chain = _as_chain_char(chain[1])
     for idx in split(pos, ",")
         token = strip(idx)
         isempty(token) && continue
+        seg = length(segment_lengths) + 1
+
         if occursin("-", token)
             i_str, j_str = split(token, "-", limit = 2)
         else
             i_str, j_str = token, nothing
         end
 
-        if all(isletter, i_str) && j_str === nothing
+        if numbering == :pdb && all(isletter, i_str) && j_str === nothing
             c = i_str[1]
             push!(residue_set, nothing)
             push!(chain_set, c)
-            push!(len_set, c)
-        else
-            c, i = if isletter(i_str[1])
-                i_str[1], parse(Int, i_str[2:end])
+            push!(icode_set, ' ')
+            push!(entry_segment, seg)
+            push!(segment_lengths, 0)
+            continue
+        end
+
+        if numbering == :chain
+            i_chain, i_num = if occursin(":", i_str)
+                cs, ns = split(i_str, ":", limit = 2)
+                _as_chain_char(cs), parse(Int, ns)
             else
-                chain[1][1], parse(Int, i_str)
+                default_chain, parse(Int, i_str)
             end
-            j = if j_str === nothing
-                i
+            j_chain, j_num = if j_str === nothing
+                i_chain, i_num
+            elseif occursin(":", j_str)
+                cs, ns = split(j_str, ":", limit = 2)
+                _as_chain_char(cs), parse(Int, ns)
             else
-                isletter(j_str[1]) ? parse(Int, j_str[2:end]) : parse(Int, j_str)
+                i_chain, parse(Int, j_str)
             end
-            for r in i:j
+            i_chain == j_chain || throw(ArgumentError("chain-position ranges must stay within one chain"))
+            step = i_num <= j_num ? 1 : -1
+            for r in i_num:step:j_num
                 push!(residue_set, r)
-                push!(chain_set, c)
+                push!(chain_set, i_chain)
+                push!(icode_set, ' ')
+                push!(entry_segment, seg)
             end
-            push!(len_set, j - i + 1)
+            push!(segment_lengths, abs(j_num - i_num) + 1)
+        else
+            i_ref = _parse_pdb_label(i_str, default_chain)
+            j_ref = j_str === nothing ? i_ref : _parse_pdb_label(j_str, i_ref.chain)
+            i_ref.chain == j_ref.chain || throw(ArgumentError("PDB residue ranges must stay within one chain"))
+
+            # Keep range semantics by walking contiguous residues in file order between endpoints.
+            residue_arr = Int.(residue)
+            chain_arr = _as_chain_char.(chain)
+            icode_arr = Char[_as_chain_char(c) for c in icode]
+            i_idx = _find_unique_pdb_index(residue_arr, chain_arr, icode_arr, i_ref)
+            j_idx = _find_unique_pdb_index(residue_arr, chain_arr, icode_arr, j_ref)
+            lo, hi = minmax(i_idx, j_idx)
+            for row_idx in lo:hi
+                chain_arr[row_idx] == i_ref.chain || continue
+                push!(residue_set, residue_arr[row_idx])
+                push!(chain_set, chain_arr[row_idx])
+                push!(icode_set, icode_arr[row_idx])
+                push!(entry_segment, seg)
+            end
+            push!(segment_lengths, hi - lo + 1)
         end
     end
 
     residue_arr = Int.(residue)
-    chain_arr = [c === nothing ? ' ' : String(c)[1] for c in chain]
+    chain_arr = _as_chain_char.(chain)
+    icode_arr = Char[_as_chain_char(c) for c in icode]
+    chain_pos_arr = chain_pos === nothing ? Int.(collect(1:length(residue_arr))) : Int.(chain_pos)
 
     pos_set = Int[]
-    for (i, c) in zip(residue_set, chain_set)
+    for entry_i in eachindex(residue_set)
+        i = residue_set[entry_i]
+        c = chain_set[entry_i]
         if i === nothing
             idxs = findall(ch -> ch == c, chain_arr)
             isempty(idxs) && throw(ArgumentError("chain $c not found"))
             append!(pos_set, idxs .- 1)
-            q = findfirst(==(c), len_set)
-            q !== nothing && (len_set[q] = length(idxs))
+            segment_lengths[entry_segment[entry_i]] = length(idxs)
         else
-            idxs = findall(((residue_arr .== i) .& (chain_arr .== c)))
-            length(idxs) == 1 || throw(ArgumentError("position $i in chain $c not found uniquely"))
-            push!(pos_set, idxs[1] - 1)
+            if numbering == :chain
+                idxs = findall((chain_arr .== c) .& (chain_pos_arr .== i))
+                length(idxs) == 1 || throw(ArgumentError("chain position $i in chain $c not found uniquely"))
+                push!(pos_set, idxs[1] - 1)
+            else
+                icode_here = icode_set[entry_i]
+                idxs = findall((residue_arr .== i) .& (chain_arr .== c) .& (icode_arr .== icode_here))
+                if length(idxs) != 1
+                    idxs = findall((residue_arr .== i) .& (chain_arr .== c))
+                end
+                length(idxs) == 1 || throw(ArgumentError("position $i in chain $c not found uniquely"))
+                push!(pos_set, idxs[1] - 1)
+            end
         end
     end
 
-    return (
-        residue = residue_set,
-        chain = chain_set,
-        length = len_set,
-        pos = pos_set,
-    )
+    return PrepPosResult(residue_set, chain_set, segment_lengths, pos_set)
 end
 
-struct PreparedPDB
-    batch
+const _BatchRecord = NamedTuple{
+    (:aatype, :all_atom_positions, :all_atom_mask),
+    Tuple{Vector{Int32}, Array{Float32, 3}, Array{Float32, 2}},
+}
+const _CBRecord = NamedTuple{(:atoms, :mask), Tuple{Array{Float32, 2}, Vector{Float32}}}
+const _PDBIndexRecord = NamedTuple{
+    (:residue, :chain, :icode, :chain_pos),
+    Tuple{Vector{Int32}, Vector{Union{Nothing, String}}, Vector{Char}, Vector{Int32}},
+}
+
+struct PreparedPDB{TB, TI, TC}
+    batch::TB
     residue_index::Vector{Int32}
-    idx
+    idx::TI
     lengths::Vector{Int}
-    cb_feat
+    cb_feat::TC
 end
 
-struct PreparedMPNNInputs
+struct PreparedMPNNInputs{TP<:PreparedPDB}
     X::Array{Float32, 3}
     mask::Vector{Float32}
     S::Vector{Int32}
@@ -86,7 +194,7 @@ struct PreparedMPNNInputs
     lengths::Vector{Int}
     bias::Matrix{Float32}
     fix_pos::Vector{Int}
-    pdb::PreparedPDB
+    pdb::TP
     tied_lengths::Bool
     len::Int
 end
@@ -266,6 +374,7 @@ function from_pdb_string(pdb_str::AbstractString; chain_id::Union{Nothing, Abstr
     residue_chain = Char[]
     residue_resname = String[]
     residue_resseq = Int32[]
+    residue_icode = Char[]
     residue_pos = Matrix{Float32}[]
     residue_mask = Vector{Float32}[]
     residue_b = Vector{Float32}[]
@@ -283,15 +392,12 @@ function from_pdb_string(pdb_str::AbstractString; chain_id::Union{Nothing, Abstr
         resseq == typemin(Int) && continue
         icode_s = _field(line, 27, 27)
         icode = isempty(icode_s) ? ' ' : icode_s[1]
-        if icode != ' '
-            throw(ArgumentError("PDB contains an insertion code at chain $(chain) and residue index $(resseq)."))
-        end
-
         key = (chain, resseq, icode)
         idx = get!(residue_lookup, key) do
             push!(residue_chain, chain)
             push!(residue_resname, _strip_field(line, 18, 20))
             push!(residue_resseq, Int32(resseq))
+            push!(residue_icode, icode)
             push!(residue_pos, zeros(Float32, length(_AF_ATOM_TYPES), 3))
             push!(residue_mask, zeros(Float32, length(_AF_ATOM_TYPES)))
             push!(residue_b, zeros(Float32, length(_AF_ATOM_TYPES)))
@@ -326,6 +432,7 @@ function from_pdb_string(pdb_str::AbstractString; chain_id::Union{Nothing, Abstr
 
     atom_positions = zeros(Float32, L, length(_AF_ATOM_TYPES), 3)
     atom_mask = zeros(Float32, L, length(_AF_ATOM_TYPES))
+    insertion_code = Vector{Char}(undef, L)
     b_factors = zeros(Float32, L, length(_AF_ATOM_TYPES))
     aatype = Vector{Int32}(undef, L)
     residue_index = Vector{Int32}(undef, L)
@@ -335,12 +442,13 @@ function from_pdb_string(pdb_str::AbstractString; chain_id::Union{Nothing, Abstr
         restype_idx = get(_AF_RESTYPE_ORDER, res_short, 20)
         aatype[out_i] = Int32(restype_idx)
         residue_index[out_i] = residue_resseq[src_i]
+        insertion_code[out_i] = residue_icode[src_i]
         atom_positions[out_i, :, :] .= residue_pos[src_i]
         atom_mask[out_i, :] .= residue_mask[src_i]
         b_factors[out_i, :] .= residue_b[src_i]
     end
 
-    return ParsedProtein(atom_positions, atom_mask, aatype, residue_index, b_factors)
+    return ParsedProtein(atom_positions, atom_mask, aatype, residue_index, insertion_code, b_factors)
 end
 
 function _add_cb!(all_atom_positions::Array{Float32, 3}, all_atom_mask::Array{Float32, 2})
@@ -368,20 +476,39 @@ function _add_cb!(all_atom_positions::Array{Float32, 3}, all_atom_mask::Array{Fl
 end
 
 function _scatter_vec(x::AbstractVector{T}, r::AbstractVector{<:Integer}, len::Integer, default::T) where {T}
-    y = fill(default, Int(len))
-    @inbounds y[Int.(r) .+ 1] = x
+    len_i = Int(len)
+    y = fill(default, len_i)
+    @inbounds for src in eachindex(x, r)
+        dest = Int(r[src]) + 1
+        1 <= dest <= len_i || throw(BoundsError(y, dest))
+        y[dest] = x[src]
+    end
     return y
 end
 
 function _scatter_mat(x::AbstractArray{T, 2}, r::AbstractVector{<:Integer}, len::Integer, default::T) where {T}
-    y = fill(default, Int(len), size(x, 2))
-    @inbounds y[Int.(r) .+ 1, :] = x
+    len_i = Int(len)
+    y = fill(default, len_i, size(x, 2))
+    @inbounds for src in axes(x, 1)
+        dest = Int(r[src]) + 1
+        1 <= dest <= len_i || throw(BoundsError(y, dest))
+        for j in axes(x, 2)
+            y[dest, j] = x[src, j]
+        end
+    end
     return y
 end
 
 function _scatter_t3(x::AbstractArray{T, 3}, r::AbstractVector{<:Integer}, len::Integer, default::T) where {T}
-    y = fill(default, Int(len), size(x, 2), size(x, 3))
-    @inbounds y[Int.(r) .+ 1, :, :] = x
+    len_i = Int(len)
+    y = fill(default, len_i, size(x, 2), size(x, 3))
+    @inbounds for src in axes(x, 1)
+        dest = Int(r[src]) + 1
+        1 <= dest <= len_i || throw(BoundsError(y, dest))
+        for j in axes(x, 2), k in axes(x, 3)
+            y[dest, j, k] = x[src, j, k]
+        end
+    end
     return y
 end
 
@@ -411,11 +538,11 @@ function prep_pdb(
     ignore_missing = false,
 )
     chains = _normalize_chain_list(chain)
-    outputs_batch = NamedTuple[]
+    outputs_batch = _BatchRecord[]
     outputs_residue_index = Vector{Vector{Int32}}()
-    outputs_cb = NamedTuple[]
+    outputs_cb = _CBRecord[]
     residue_idx_records = Vector{Vector{Int32}}()
-    chain_idx_records = Vector{Vector{Union{Nothing, String}}}()
+    idx_records = _PDBIndexRecord[]
     full_lengths = Int[]
     last = Int32(0)
 
@@ -429,6 +556,8 @@ function prep_pdb(
             all_atom_positions = copy(protein_obj.atom_positions),
             all_atom_mask = copy(protein_obj.atom_mask),
             residue_index = copy(protein_obj.residue_index),
+            insertion_code = copy(protein_obj.insertion_code),
+            chain_pos = Int32.(collect(1:length(protein_obj.residue_index))),
         )
 
         cb_feat = _add_cb!(batch.all_atom_positions, batch.all_atom_mask)
@@ -441,6 +570,8 @@ function prep_pdb(
                 all_atom_positions = batch.all_atom_positions[keep, :, :],
                 all_atom_mask = batch.all_atom_mask[keep, :],
                 residue_index = batch.residue_index[keep],
+                insertion_code = batch.insertion_code[keep],
+                chain_pos = batch.chain_pos[keep],
             )
             residue_index_out = Int32.(batch.residue_index .+ last)
         else
@@ -453,6 +584,8 @@ function prep_pdb(
                 all_atom_positions = _scatter_t3(batch.all_atom_positions, r, len, 0f0),
                 all_atom_mask = _scatter_mat(batch.all_atom_mask, r, len, 0f0),
                 residue_index = _scatter_vec(batch.residue_index, r, len, Int32(-1)),
+                insertion_code = _scatter_vec(batch.insertion_code, r, len, ' '),
+                chain_pos = _scatter_vec(batch.chain_pos, r, len, Int32(-1)),
             )
             residue_index_out = Int32.(collect(0:(len - 1)) .+ last)
         end
@@ -463,7 +596,15 @@ function prep_pdb(
         push!(outputs_cb, cb_feat)
         push!(residue_idx_records, batch.residue_index)
         chain_label = chain_i === nothing ? nothing : chain_i
-        push!(chain_idx_records, fill(chain_label, length(batch.residue_index)))
+        push!(
+            idx_records,
+            (
+                residue = batch.residue_index,
+                chain = fill(chain_label, length(batch.residue_index)),
+                icode = batch.insertion_code,
+                chain_pos = batch.chain_pos,
+            ),
+        )
         push!(full_lengths, length(residue_index_out))
     end
 
@@ -479,7 +620,9 @@ function prep_pdb(
     )
     idx = (
         residue = reduce(vcat, residue_idx_records),
-        chain = reduce(vcat, chain_idx_records),
+        chain = reduce(vcat, getfield.(idx_records, :chain)),
+        icode = reduce(vcat, getfield.(idx_records, :icode)),
+        chain_pos = reduce(vcat, getfield.(idx_records, :chain_pos)),
     )
     return PreparedPDB(batch_concat, residue_index_concat, idx, full_lengths, cb_concat)
 end
@@ -490,6 +633,7 @@ function prep_inputs(;
     homooligomer::Bool = false,
     ignore_missing = true,
     fix_pos::Union{Nothing, AbstractVector{<:Integer}, AbstractString} = nothing,
+    fix_numbering::Symbol = :pdb,
     inverse::Bool = false,
     rm_aa::Union{Nothing, AbstractString} = nothing,
 )
@@ -513,7 +657,14 @@ function prep_inputs(;
 
     if fix_pos !== nothing
         positions = if fix_pos isa AbstractString
-            pos_info = prep_pos(String(fix_pos); residue = pdb.idx.residue, chain = pdb.idx.chain)
+            pos_info = prep_pos(
+                String(fix_pos);
+                residue = pdb.idx.residue,
+                chain = pdb.idx.chain,
+                icode = hasproperty(pdb.idx, :icode) ? pdb.idx.icode : fill(' ', length(pdb.idx.residue)),
+                chain_pos = hasproperty(pdb.idx, :chain_pos) ? pdb.idx.chain_pos : nothing,
+                numbering = fix_numbering,
+            )
             Int.(pos_info.pos .+ 1)
         else
             Int.(collect(fix_pos))

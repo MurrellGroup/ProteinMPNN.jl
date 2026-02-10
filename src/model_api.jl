@@ -114,19 +114,25 @@ end
 
 function _manifest_num_edges(manifest_path::AbstractString, family::Symbol, model_name::AbstractString)
     isfile(manifest_path) || return nothing
-    manifest = JSON3.read(read(manifest_path, String), Dict{String, Any})
+    manifest = JSON3.read(read(manifest_path, String))
     haskey(manifest, "families") || return nothing
     families = manifest["families"]
     family_folder = _WEIGHT_FAMILY_FOLDERS[family]
     haskey(families, family_folder) || return nothing
 
     expected_relpath = "$(family_folder)/$(weight_filename(model_name = model_name))"
-    checkpoints = families[family_folder]["checkpoints"]
+    family_entry = families[family_folder]
+    haskey(family_entry, "checkpoints") || return nothing
+    checkpoints = family_entry["checkpoints"]
     for ck in checkpoints
-        if ck["output_safetensors"] == expected_relpath
-            meta = ck["checkpoint_metadata"]
-            return Int(meta["num_edges"])
-        end
+        haskey(ck, "output_safetensors") || continue
+        String(ck["output_safetensors"]) == expected_relpath || continue
+        haskey(ck, "checkpoint_metadata") || continue
+        meta = ck["checkpoint_metadata"]
+        haskey(meta, "num_edges") || continue
+        num_edges = Int(meta["num_edges"])
+        num_edges > 0 || return nothing
+        return num_edges
     end
     return nothing
 end
