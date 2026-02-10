@@ -462,6 +462,8 @@ end
     @test out.seq[1] isa String
     @test size(out.score) == (1,)
     @test size(out.seqid) == (1,)
+    @test_throws ArgumentError sample_parallel(model; batch = 1, temperature = 0.0)
+    @test_throws ArgumentError sample_parallel(model; batch = 1, temperature = NaN)
 end
 
 @testset "High-Level score/get_logits" begin

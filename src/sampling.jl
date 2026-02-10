@@ -8,6 +8,13 @@
     return out
 end
 
+@inline function _validated_temperature(temperature::Real)
+    t = Float32(temperature)
+    isfinite(t) || throw(ArgumentError("temperature must be finite, got $temperature"))
+    t > 0f0 || throw(ArgumentError("temperature must be > 0, got $temperature"))
+    return t
+end
+
 function _encode_sampling_context(
     params::ProteinMPNNParams,
     X::AbstractArray{<:Real, 3},
@@ -213,9 +220,10 @@ function _sample_with_gumbel_from_context(
         size(gumbel_noise, 2) == G || throw(ArgumentError("gumbel_noise second dimension must match decoding group width"))
         size(gumbel_noise, 3) == 21 || throw(ArgumentError("gumbel_noise last dimension must be 21"))
     end
+    t_temp = _validated_temperature(temperature)
     gbuf = zeros(Float32, G, 21)
     logits_mean = zeros(Float32, 21)
-    inv_temp = 1f0 / Float32(temperature)
+    inv_temp = 1f0 / t_temp
 
     E_idx_t = Matrix{Int}(undef, G, K)
     mask_t = Vector{Float32}(undef, G)
@@ -393,12 +401,13 @@ function sample_with_gumbel(
     gumbel_noise::Union{Nothing, AbstractArray{<:Real, 3}} = nothing,
     rng::AbstractRNG = Random.default_rng(),
 )
+    temp = _validated_temperature(temperature)
     ctx = _encode_sampling_context(params, X, mask, residue_idx, chain_idx)
     return _sample_with_gumbel_from_context(
         params,
         ctx;
         decoding_order = _as_order_matrix(decoding_order),
-        temperature = temperature,
+        temperature = temp,
         bias = bias,
         gumbel_noise = gumbel_noise,
         rng = rng,
@@ -549,6 +558,7 @@ function sample_parallel(
     prepared = _resolve_prepared_inputs(model, inputs)
     B = Int(batch)
     B > 0 || throw(ArgumentError("batch must be positive"))
+    temp = _validated_temperature(temperature)
 
     if gumbel_noise !== nothing
         size(gumbel_noise, 1) == B || throw(ArgumentError("gumbel_noise first dimension must equal batch"))
@@ -627,14 +637,14 @@ function sample_parallel(
 
         Threads.@threads for b in 1:B
             gumbel_b = gumbel_noise === nothing ? nothing : view(gumbel_noise, b, :, :, :)
-            out = _sample_with_gumbel_from_context(
-                model.params,
-                ctx;
-                decoding_order = order_inputs[b],
-                temperature = temperature,
-                bias = bias_internal,
-                gumbel_noise = gumbel_b,
-                rng = MersenneTwister(rng_seeds[b]),
+                out = _sample_with_gumbel_from_context(
+                    model.params,
+                    ctx;
+                    decoding_order = order_inputs[b],
+                    temperature = temp,
+                    bias = bias_internal,
+                    gumbel_noise = gumbel_b,
+                    rng = MersenneTwister(rng_seeds[b]),
             )
             S_internal[b, :, :] .= out.S
             logits_internal[b, :, :] .= out.logits_internal
@@ -649,14 +659,14 @@ function sample_parallel(
                 tied_groups = tied_groups,
             ) : fixed_order
             gumbel_b = gumbel_noise === nothing ? nothing : view(gumbel_noise, b, :, :, :)
-            out = _sample_with_gumbel_from_context(
-                model.params,
-                ctx;
-                decoding_order = order_b,
-                temperature = temperature,
-                bias = bias_internal,
-                gumbel_noise = gumbel_b,
-                rng = rng,
+                out = _sample_with_gumbel_from_context(
+                    model.params,
+                    ctx;
+                    decoding_order = order_b,
+                    temperature = temp,
+                    bias = bias_internal,
+                    gumbel_noise = gumbel_b,
+                    rng = rng,
             )
             S_internal[b, :, :] .= out.S
             logits_internal[b, :, :] .= out.logits_internal
