@@ -27,6 +27,10 @@ export positionwise_ff, enc_layer_forward, encoder_stack_forward
 export DecLayerParams, dec_layer_forward, unconditional_decoder_forward
 export ProteinMPNNParams, params_from_fixture, embed_tokens, score_logits
 export params_from_safetensors_state, params_from_safetensors
+export linear_lastdim_zygote, layernorm_lastdim_zygote
+export gather_nodes_by_edge_zygote, cat_neighbors_nodes_zygote
+export positionwise_ff_zygote, enc_layer_forward_zygote, encoder_stack_forward_zygote
+export dec_layer_forward_zygote
 export ProteinMPNNModel, mk_mpnn_model
 export sample_with_gumbel
 export sample_parallel
@@ -46,6 +50,7 @@ include("encoder.jl")
 include("decoder.jl")
 include("model.jl")
 include("model_api.jl")
+include("ad_zygote.jl")
 include("sampling.jl")
 
 end # module ProteinMPNN

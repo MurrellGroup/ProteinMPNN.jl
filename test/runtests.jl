@@ -1,5 +1,6 @@
 using Test
 using Random
+using Zygote
 using ProteinMPNN
 
 @testset "Alphabet Conversion" begin
@@ -488,4 +489,376 @@ end
 
     uncond_logits = get_unconditional_logits(model)
     @test maximum(abs.(uncond_logits .- fixture["unconditional_logits"])) <= 2.5e-4
+end
+
+@testset "Zygote Forward Parity vs Fast Path" begin
+    fixture_path = joinpath(
+        pkgdir(ProteinMPNN),
+        "reference",
+        "baselines",
+        "1O91_chainA_seed0_batch2_temp0p1.npz",
+    )
+    fixture = load_baseline_npz(fixture_path)
+
+    mask_V = vec(Float32.(fixture["inputs_mask"]))
+    mask_attend = Float32.(fixture["raw_mask_attend"])
+    E_idx = Int.(fixture["raw_edge_idx"]) .+ 1
+
+    enc_dense = PositionWiseFFParams(
+        Float32.(fixture["enc0_param_dense_in_w"]),
+        Float32.(vec(fixture["enc0_param_dense_in_b"])),
+        Float32.(fixture["enc0_param_dense_out_w"]),
+        Float32.(vec(fixture["enc0_param_dense_out_b"])),
+    )
+    enc_params = EncLayerParams(
+        Float32.(fixture["enc0_param_W1_w"]),
+        Float32.(vec(fixture["enc0_param_W1_b"])),
+        Float32.(fixture["enc0_param_W2_w"]),
+        Float32.(vec(fixture["enc0_param_W2_b"])),
+        Float32.(fixture["enc0_param_W3_w"]),
+        Float32.(vec(fixture["enc0_param_W3_b"])),
+        Float32.(fixture["enc0_param_W11_w"]),
+        Float32.(vec(fixture["enc0_param_W11_b"])),
+        Float32.(fixture["enc0_param_W12_w"]),
+        Float32.(vec(fixture["enc0_param_W12_b"])),
+        Float32.(fixture["enc0_param_W13_w"]),
+        Float32.(vec(fixture["enc0_param_W13_b"])),
+        Float32.(vec(fixture["enc0_param_norm1_scale"])),
+        Float32.(vec(fixture["enc0_param_norm1_offset"])),
+        Float32.(vec(fixture["enc0_param_norm2_scale"])),
+        Float32.(vec(fixture["enc0_param_norm2_offset"])),
+        Float32.(vec(fixture["enc0_param_norm3_scale"])),
+        Float32.(vec(fixture["enc0_param_norm3_offset"])),
+        enc_dense,
+    )
+    enc_fast = enc_layer_forward(
+        Float32.(fixture["enc0_h_V0"]),
+        Float32.(fixture["enc0_h_E0"]),
+        E_idx,
+        mask_V,
+        mask_attend,
+        enc_params;
+        scale = 30.0f0,
+    )
+    enc_ad = enc_layer_forward_zygote(
+        Float32.(fixture["enc0_h_V0"]),
+        Float32.(fixture["enc0_h_E0"]),
+        E_idx,
+        mask_V,
+        mask_attend,
+        enc_params;
+        scale = 30.0f0,
+    )
+    @test maximum(abs.(enc_fast.h_V .- enc_ad.h_V)) <= 2e-6
+    @test maximum(abs.(enc_fast.h_E .- enc_ad.h_E)) <= 3e-6
+
+    dec_dense = PositionWiseFFParams(
+        Float32.(fixture["dec0_param_dense_in_w"]),
+        Float32.(vec(fixture["dec0_param_dense_in_b"])),
+        Float32.(fixture["dec0_param_dense_out_w"]),
+        Float32.(vec(fixture["dec0_param_dense_out_b"])),
+    )
+    dec_params = DecLayerParams(
+        Float32.(fixture["dec0_param_W1_w"]),
+        Float32.(vec(fixture["dec0_param_W1_b"])),
+        Float32.(fixture["dec0_param_W2_w"]),
+        Float32.(vec(fixture["dec0_param_W2_b"])),
+        Float32.(fixture["dec0_param_W3_w"]),
+        Float32.(vec(fixture["dec0_param_W3_b"])),
+        Float32.(vec(fixture["dec0_param_norm1_scale"])),
+        Float32.(vec(fixture["dec0_param_norm1_offset"])),
+        Float32.(vec(fixture["dec0_param_norm2_scale"])),
+        Float32.(vec(fixture["dec0_param_norm2_offset"])),
+        dec_dense,
+    )
+    dec_fast = dec_layer_forward(
+        Float32.(fixture["dec0_h_V0"]),
+        Float32.(fixture["dec_uncond_h_EXV_encoder"]),
+        mask_V,
+        dec_params;
+        scale = 30.0f0,
+    )
+    dec_ad = dec_layer_forward_zygote(
+        Float32.(fixture["dec0_h_V0"]),
+        Float32.(fixture["dec_uncond_h_EXV_encoder"]),
+        mask_V,
+        dec_params;
+        scale = 30.0f0,
+    )
+    @test maximum(abs.(dec_fast .- dec_ad)) <= 2e-6
+
+    Random.seed!(123)
+    max_enc_h_V = 0f0
+    max_enc_h_E = 0f0
+    max_dec_h_V = 0f0
+    for _ in 1:5
+        L = rand(12:40)
+        K = rand(4:min(12, L))
+        D = 128
+        h_V = randn(Float32, L, D)
+        h_E = randn(Float32, L, K, D)
+        E_idx_rand = rand(1:L, L, K)
+        mask_V_rand = Float32.(rand(Float32, L) .> 0.1f0)
+        mask_attend_rand = Float32.(rand(Float32, L, K) .> 0.2f0)
+
+        enc_dense_rand = PositionWiseFFParams(
+            randn(Float32, D, 4D),
+            randn(Float32, 4D),
+            randn(Float32, 4D, D),
+            randn(Float32, D),
+        )
+        enc_rand = EncLayerParams(
+            randn(Float32, 3D, D),
+            randn(Float32, D),
+            randn(Float32, D, D),
+            randn(Float32, D),
+            randn(Float32, D, D),
+            randn(Float32, D),
+            randn(Float32, 3D, D),
+            randn(Float32, D),
+            randn(Float32, D, D),
+            randn(Float32, D),
+            randn(Float32, D, D),
+            randn(Float32, D),
+            randn(Float32, D),
+            randn(Float32, D),
+            randn(Float32, D),
+            randn(Float32, D),
+            randn(Float32, D),
+            randn(Float32, D),
+            enc_dense_rand,
+        )
+        enc_fast_rand = enc_layer_forward(
+            h_V,
+            h_E,
+            E_idx_rand,
+            mask_V_rand,
+            mask_attend_rand,
+            enc_rand;
+            scale = 30.0f0,
+        )
+        enc_ad_rand = enc_layer_forward_zygote(
+            h_V,
+            h_E,
+            E_idx_rand,
+            mask_V_rand,
+            mask_attend_rand,
+            enc_rand;
+            scale = 30.0f0,
+        )
+        max_enc_h_V = max(max_enc_h_V, maximum(abs.(enc_fast_rand.h_V .- enc_ad_rand.h_V)))
+        max_enc_h_E = max(max_enc_h_E, maximum(abs.(enc_fast_rand.h_E .- enc_ad_rand.h_E)))
+
+        dec_dense_rand = PositionWiseFFParams(
+            randn(Float32, D, 4D),
+            randn(Float32, 4D),
+            randn(Float32, 4D, D),
+            randn(Float32, D),
+        )
+        dec_rand = DecLayerParams(
+            randn(Float32, 2D, D),
+            randn(Float32, D),
+            randn(Float32, D, D),
+            randn(Float32, D),
+            randn(Float32, D, D),
+            randn(Float32, D),
+            randn(Float32, D),
+            randn(Float32, D),
+            randn(Float32, D),
+            randn(Float32, D),
+            dec_dense_rand,
+        )
+        h_V_dec = randn(Float32, L, D)
+        h_E_dec = randn(Float32, L, K, D)
+        dec_fast_rand = dec_layer_forward(h_V_dec, h_E_dec, mask_V_rand, dec_rand; scale = 30.0f0)
+        dec_ad_rand = dec_layer_forward_zygote(h_V_dec, h_E_dec, mask_V_rand, dec_rand; scale = 30.0f0)
+        max_dec_h_V = max(max_dec_h_V, maximum(abs.(dec_fast_rand .- dec_ad_rand)))
+    end
+    @test max_enc_h_V <= 3e-6
+    @test max_enc_h_E <= 6e-6
+    @test max_dec_h_V <= 3e-6
+end
+
+@testset "Zygote Backward Parity (JAX Reference)" begin
+    fixture_path = joinpath(
+        pkgdir(ProteinMPNN),
+        "reference",
+        "baselines",
+        "1O91_chainA_seed0_batch2_temp0p1.npz",
+    )
+    grad_path = joinpath(
+        pkgdir(ProteinMPNN),
+        "reference",
+        "baselines",
+        "1O91_chainA_gradients_jax.npz",
+    )
+    fixture = load_baseline_npz(fixture_path)
+    grad_ref = load_baseline_npz(grad_path)
+    max_abs_err(x, y) = maximum(abs.(x .- y))
+    rel_scale(y) = maximum(abs.(y))
+
+    mask_V = vec(Float32.(fixture["inputs_mask"]))
+
+    dec_dense = PositionWiseFFParams(
+        Float32.(fixture["dec0_param_dense_in_w"]),
+        Float32.(vec(fixture["dec0_param_dense_in_b"])),
+        Float32.(fixture["dec0_param_dense_out_w"]),
+        Float32.(vec(fixture["dec0_param_dense_out_b"])),
+    )
+    dec_base = DecLayerParams(
+        Float32.(fixture["dec0_param_W1_w"]),
+        Float32.(vec(fixture["dec0_param_W1_b"])),
+        Float32.(fixture["dec0_param_W2_w"]),
+        Float32.(vec(fixture["dec0_param_W2_b"])),
+        Float32.(fixture["dec0_param_W3_w"]),
+        Float32.(vec(fixture["dec0_param_W3_b"])),
+        Float32.(vec(fixture["dec0_param_norm1_scale"])),
+        Float32.(vec(fixture["dec0_param_norm1_offset"])),
+        Float32.(vec(fixture["dec0_param_norm2_scale"])),
+        Float32.(vec(fixture["dec0_param_norm2_offset"])),
+        dec_dense,
+    )
+    h_V_dec = Float32.(fixture["dec0_h_V0"])
+    h_E_dec = Float32.(fixture["dec_uncond_h_EXV_encoder"])
+
+    loss_dec_W1(W1) = sum(dec_layer_forward_zygote(
+        h_V_dec,
+        h_E_dec,
+        mask_V,
+        DecLayerParams(
+            W1,
+            dec_base.W1_b,
+            dec_base.W2_w,
+            dec_base.W2_b,
+            dec_base.W3_w,
+            dec_base.W3_b,
+            dec_base.norm1_scale,
+            dec_base.norm1_offset,
+            dec_base.norm2_scale,
+            dec_base.norm2_offset,
+            dec_base.dense,
+        );
+        scale = 30.0f0,
+    ))
+    grad_dec_W1 = Zygote.gradient(loss_dec_W1, dec_base.W1_w)[1]
+    grad_dec_W1_ref = Float32.(grad_ref["grad_dec0_W1_w"])
+    @test max_abs_err(grad_dec_W1, grad_dec_W1_ref) <= 4e-4 + 1e-5 * rel_scale(grad_dec_W1_ref)
+
+    loss_dec_dense_out(Wdense) = sum(dec_layer_forward_zygote(
+        h_V_dec,
+        h_E_dec,
+        mask_V,
+        DecLayerParams(
+            dec_base.W1_w,
+            dec_base.W1_b,
+            dec_base.W2_w,
+            dec_base.W2_b,
+            dec_base.W3_w,
+            dec_base.W3_b,
+            dec_base.norm1_scale,
+            dec_base.norm1_offset,
+            dec_base.norm2_scale,
+            dec_base.norm2_offset,
+            PositionWiseFFParams(
+                dec_base.dense.W_in_w,
+                dec_base.dense.W_in_b,
+                Wdense,
+                dec_base.dense.W_out_b,
+            ),
+        );
+        scale = 30.0f0,
+    ))
+    grad_dec_dense_out = Zygote.gradient(loss_dec_dense_out, dec_base.dense.W_out_w)[1]
+    grad_dec_dense_out_ref = Float32.(grad_ref["grad_dec0_dense_out_w"])
+    @test max_abs_err(grad_dec_dense_out, grad_dec_dense_out_ref) <= 1e-4 + 1e-5 * rel_scale(grad_dec_dense_out_ref)
+
+    enc_dense = PositionWiseFFParams(
+        Float32.(fixture["enc0_param_dense_in_w"]),
+        Float32.(vec(fixture["enc0_param_dense_in_b"])),
+        Float32.(fixture["enc0_param_dense_out_w"]),
+        Float32.(vec(fixture["enc0_param_dense_out_b"])),
+    )
+    enc_base = EncLayerParams(
+        Float32.(fixture["enc0_param_W1_w"]),
+        Float32.(vec(fixture["enc0_param_W1_b"])),
+        Float32.(fixture["enc0_param_W2_w"]),
+        Float32.(vec(fixture["enc0_param_W2_b"])),
+        Float32.(fixture["enc0_param_W3_w"]),
+        Float32.(vec(fixture["enc0_param_W3_b"])),
+        Float32.(fixture["enc0_param_W11_w"]),
+        Float32.(vec(fixture["enc0_param_W11_b"])),
+        Float32.(fixture["enc0_param_W12_w"]),
+        Float32.(vec(fixture["enc0_param_W12_b"])),
+        Float32.(fixture["enc0_param_W13_w"]),
+        Float32.(vec(fixture["enc0_param_W13_b"])),
+        Float32.(vec(fixture["enc0_param_norm1_scale"])),
+        Float32.(vec(fixture["enc0_param_norm1_offset"])),
+        Float32.(vec(fixture["enc0_param_norm2_scale"])),
+        Float32.(vec(fixture["enc0_param_norm2_offset"])),
+        Float32.(vec(fixture["enc0_param_norm3_scale"])),
+        Float32.(vec(fixture["enc0_param_norm3_offset"])),
+        enc_dense,
+    )
+    h_V_enc = Float32.(fixture["enc0_h_V0"])
+    h_E_enc = Float32.(fixture["enc0_h_E0"])
+    E_idx = Int.(fixture["raw_edge_idx"]) .+ 1
+    mask_attend = Float32.(fixture["raw_mask_attend"])
+
+    loss_enc_W1(W1) = begin
+        p = EncLayerParams(
+            W1,
+            enc_base.W1_b,
+            enc_base.W2_w,
+            enc_base.W2_b,
+            enc_base.W3_w,
+            enc_base.W3_b,
+            enc_base.W11_w,
+            enc_base.W11_b,
+            enc_base.W12_w,
+            enc_base.W12_b,
+            enc_base.W13_w,
+            enc_base.W13_b,
+            enc_base.norm1_scale,
+            enc_base.norm1_offset,
+            enc_base.norm2_scale,
+            enc_base.norm2_offset,
+            enc_base.norm3_scale,
+            enc_base.norm3_offset,
+            enc_base.dense,
+        )
+        out = enc_layer_forward_zygote(h_V_enc, h_E_enc, E_idx, mask_V, mask_attend, p; scale = 30.0f0)
+        return sum(out.h_V) + sum(out.h_E)
+    end
+    grad_enc_W1 = Zygote.gradient(loss_enc_W1, enc_base.W1_w)[1]
+    grad_enc_W1_ref = Float32.(grad_ref["grad_enc0_W1_w"])
+    @test max_abs_err(grad_enc_W1, grad_enc_W1_ref) <= 1e-2 + 2e-5 * rel_scale(grad_enc_W1_ref)
+
+    loss_enc_W13(W13) = begin
+        p = EncLayerParams(
+            enc_base.W1_w,
+            enc_base.W1_b,
+            enc_base.W2_w,
+            enc_base.W2_b,
+            enc_base.W3_w,
+            enc_base.W3_b,
+            enc_base.W11_w,
+            enc_base.W11_b,
+            enc_base.W12_w,
+            enc_base.W12_b,
+            W13,
+            enc_base.W13_b,
+            enc_base.norm1_scale,
+            enc_base.norm1_offset,
+            enc_base.norm2_scale,
+            enc_base.norm2_offset,
+            enc_base.norm3_scale,
+            enc_base.norm3_offset,
+            enc_base.dense,
+        )
+        out = enc_layer_forward_zygote(h_V_enc, h_E_enc, E_idx, mask_V, mask_attend, p; scale = 30.0f0)
+        return sum(out.h_V) + sum(out.h_E)
+    end
+    grad_enc_W13 = Zygote.gradient(loss_enc_W13, enc_base.W13_w)[1]
+    grad_enc_W13_ref = Float32.(grad_ref["grad_enc0_W13_w"])
+    @test max_abs_err(grad_enc_W13, grad_enc_W13_ref) <= 1e-2 + 2e-5 * rel_scale(grad_enc_W13_ref)
 end
