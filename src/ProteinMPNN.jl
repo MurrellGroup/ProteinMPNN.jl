@@ -1,11 +1,22 @@
 module ProteinMPNN
 
 using NPZ
+using HuggingFaceApi
+using JSON3
+using SafeTensors
+using Random
+using LinearAlgebra: mul!
 using SpecialFunctions: erf
 using Statistics: mean
 
 export AF_ALPHABET, MPNN_ALPHABET
 export one_hot_aa, aa_convert, chain_index_from_lengths, make_bias, load_baseline_npz
+export ParsedProtein, PreparedPDB, PreparedMPNNInputs
+export pdb_to_string, from_pdb_string, prep_pdb, prep_pos, prep_inputs
+export DEFAULT_HF_REPO_ID, DEFAULT_HF_REVISION
+export weight_filename, hf_weight_path, list_hf_weight_files
+export download_hf_file, download_hf_weights, download_hf_weight_bundle
+export load_safetensors
 export gather_2d_by_neighbors, get_ar_mask, pairwise_distances, edge_index_from_ca
 export mask_attend_from_mask, autoregressive_masks
 export backbone_atoms_with_cb, rbf_encode, positional_buckets, positional_onehot, raw_edge_features
@@ -15,11 +26,18 @@ export PositionWiseFFParams, EncLayerParams, gelu_exact, gather_nodes_by_edge, c
 export positionwise_ff, enc_layer_forward, encoder_stack_forward
 export DecLayerParams, dec_layer_forward, unconditional_decoder_forward
 export ProteinMPNNParams, params_from_fixture, embed_tokens, score_logits
+export params_from_safetensors_state, params_from_safetensors
+export ProteinMPNNModel, mk_mpnn_model
 export sample_with_gumbel
+export sample_parallel
+export score, get_logits, get_unconditional_logits
 
 include("alphabet.jl")
 include("inputs.jl")
+include("pdb_prep.jl")
 include("baseline_io.jl")
+include("weights_hf.jl")
+include("safetensors_io.jl")
 include("graph_utils.jl")
 include("features.jl")
 include("nn_ops.jl")
@@ -27,6 +45,7 @@ include("model_blocks.jl")
 include("encoder.jl")
 include("decoder.jl")
 include("model.jl")
+include("model_api.jl")
 include("sampling.jl")
 
 end # module ProteinMPNN

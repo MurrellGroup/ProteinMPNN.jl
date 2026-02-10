@@ -54,6 +54,78 @@ cd /Users/benmurrell/JuliaM3/ProteinMPNNJuliaPort/ProteinMPNN.jl
 julia --project -e 'using Pkg; Pkg.test()'
 ```
 
+## Hugging Face weights
+
+`ProteinMPNN.jl` can now pull model artifacts directly from
+[`MurrellLab/ProteinMPNN.jl`](https://huggingface.co/MurrellLab/ProteinMPNN.jl)
+using `HuggingFaceApi.jl` (with cache managed by that package).
+
+Example REPL usage:
+
+```julia
+using ProteinMPNN
+
+# List all available safetensor files in the model repo.
+files = list_hf_weight_files()
+
+# Download a specific checkpoint.
+weight_path = download_hf_weights(family = :vanilla, model_name = "v_48_020")
+
+# Download checkpoint plus manifest/license sidecars.
+bundle = download_hf_weight_bundle(family = :soluble, model_name = "v_48_030")
+@show bundle.weight_path bundle.manifest_path bundle.license_path
+```
+
+Model-construction API (weights download + safetensors parsing):
+
+```julia
+using ProteinMPNN
+
+mpnn_model = mk_mpnn_model()  # defaults to vanilla v_48_020 from MurrellLab/ProteinMPNN.jl
+@show mpnn_model.weight_path
+@show mpnn_model.params.k_neighbors
+```
+
+Structure prep + sampling/score API:
+
+```julia
+using ProteinMPNN
+
+mpnn_model = mk_mpnn_model()
+
+# Parses PDB and caches prepared inputs on the model.
+prep_inputs(
+    mpnn_model;
+    pdb_filename = "/absolute/path/to/example.pdb",
+    chain = "A",
+    ignore_missing = true,
+)
+
+# Parallel autoregressive sampling (returns seq/logits/score/seqid).
+samples = sample_parallel(mpnn_model; batch = 10, temperature = 0.1)
+@show samples.seq
+
+# Conditional score on native sequence (or pass seq="...").
+native = score(mpnn_model; S = mpnn_model.prepared_inputs.S)
+@show native.score native.seqid
+
+# Unconditional logits (ar_mask = 0).
+u_logits = get_unconditional_logits(mpnn_model)
+@show size(u_logits)
+```
+
+Under the hood:
+
+- `load_safetensors(path)` reads safetensors files via `SafeTensors.jl`.
+- `params_from_safetensors(path)` maps checkpoint tensors to `ProteinMPNNParams`.
+- `mk_mpnn_model(...)` pulls weights from Hugging Face and returns `ProteinMPNNModel`.
+
+Default settings:
+
+- `repo_id = "MurrellLab/ProteinMPNN.jl"`
+- `revision = "main"`
+- family aliases: `:vanilla` (also `:original`), `:soluble`, `:ca`
+
 ## Roadmap
 
 Implementation plan is tracked in `ROADMAP.md`.

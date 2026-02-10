@@ -15,6 +15,25 @@ struct DecLayerParams{
     dense::PositionWiseFFParams
 end
 
+function _decoder_message_input(
+    h_V::AbstractMatrix{<:Real},
+    h_E::AbstractArray{<:Real, 3},
+)
+    L, K, Ce = size(h_E)
+    D = size(h_V, 2)
+    size(h_V, 1) == L || throw(ArgumentError("h_V rows must match h_E rows"))
+    out = Array{Float32}(undef, L, K, D + Ce)
+    @inbounds for i in 1:L, k in 1:K
+        for c in 1:D
+            out[i, k, c] = Float32(h_V[i, c])
+        end
+        for c in 1:Ce
+            out[i, k, D + c] = Float32(h_E[i, k, c])
+        end
+    end
+    return out
+end
+
 function dec_layer_forward(
     h_V::AbstractMatrix{<:Real},
     h_E::AbstractArray{<:Real, 3},
@@ -26,15 +45,12 @@ function dec_layer_forward(
     size(h_V, 1) == L || throw(ArgumentError("h_V rows must match h_E rows"))
     length(mask_V) == L || throw(ArgumentError("mask_V length must match L"))
 
-    h_V_expand = Array{Float32}(undef, L, K, size(h_V, 2))
-    @inbounds for i in 1:L, k in 1:K, c in 1:size(h_V, 2)
-        h_V_expand[i, k, c] = Float32(h_V[i, c])
-    end
-    h_EV = cat(h_V_expand, Float32.(h_E); dims = 3)
+    h_Vf = h_V isa AbstractMatrix{Float32} ? h_V : Float32.(h_V)
+    h_EV = _decoder_message_input(h_Vf, h_E)
     h_message = linear_lastdim(gelu_exact(linear_lastdim(gelu_exact(linear_lastdim(h_EV, params.W1_w, params.W1_b)), params.W2_w, params.W2_b)), params.W3_w, params.W3_b)
 
     dh = dropdims(sum(h_message; dims = 2), dims = 2) ./ Float32(scale)
-    h_V1 = layernorm_lastdim(Float32.(h_V) .+ dh, params.norm1_scale, params.norm1_offset; eps = 1e-5)
+    h_V1 = layernorm_lastdim(h_Vf .+ dh, params.norm1_scale, params.norm1_offset; eps = 1e-5)
 
     dh2 = positionwise_ff(h_V1, params.dense)
     h_V2 = layernorm_lastdim(h_V1 .+ dh2, params.norm2_scale, params.norm2_offset; eps = 1e-5)

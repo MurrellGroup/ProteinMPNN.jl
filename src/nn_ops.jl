@@ -6,19 +6,19 @@ function linear_lastdim(
     size(x, ndims(x)) == size(w, 1) || throw(ArgumentError("last dim of x must match first dim of w"))
     b !== nothing && (length(b) == size(w, 2) || throw(ArgumentError("bias length must match output dim")))
 
-    x2 = reshape(x, :, size(x, ndims(x)))
-    y2 = Matrix{Float32}(undef, size(x2, 1), size(w, 2))
-    @inbounds for i in 1:size(x2, 1), o in 1:size(w, 2)
-        acc = 0f0
-        for j in 1:size(w, 1)
-            acc += Float32(x2[i, j]) * Float32(w[j, o])
+    x2_raw = reshape(x, :, size(x, ndims(x)))
+    x2 = eltype(x2_raw) <: Float32 ? x2_raw : Matrix{Float32}(x2_raw)
+    wf = eltype(w) <: Float32 ? w : Matrix{Float32}(w)
+    y2 = Matrix{Float32}(undef, size(x2, 1), size(wf, 2))
+    mul!(y2, x2, wf)
+
+    if b !== nothing
+        bf = eltype(b) <: Float32 ? b : Float32.(b)
+        @inbounds for i in axes(y2, 1), o in axes(y2, 2)
+            y2[i, o] += bf[o]
         end
-        if b !== nothing
-            acc += Float32(b[o])
-        end
-        y2[i, o] = acc
     end
-    return reshape(y2, Base.front(size(x))..., size(w, 2))
+    return reshape(y2, Base.front(size(x))..., size(wf, 2))
 end
 
 function layernorm_lastdim(
@@ -31,28 +31,31 @@ function layernorm_lastdim(
     length(scale) == C || throw(ArgumentError("scale length must match feature dimension"))
     length(offset) == C || throw(ArgumentError("offset length must match feature dimension"))
 
-    x2 = reshape(x, :, C)
+    x2_raw = reshape(x, :, C)
+    x2 = eltype(x2_raw) <: Float32 ? x2_raw : Matrix{Float32}(x2_raw)
+    sf = eltype(scale) <: Float32 ? scale : Float32.(scale)
+    of = eltype(offset) <: Float32 ? offset : Float32.(offset)
     y2 = Matrix{Float32}(undef, size(x2, 1), C)
     epsf = Float32(eps)
 
     @inbounds for i in 1:size(x2, 1)
         mean = 0f0
         for c in 1:C
-            mean += Float32(x2[i, c])
+            mean += x2[i, c]
         end
         mean /= C
 
         var = 0f0
         for c in 1:C
-            d = Float32(x2[i, c]) - mean
+            d = x2[i, c] - mean
             var += d * d
         end
         var /= C
         inv_std = 1f0 / sqrt(var + epsf)
 
         for c in 1:C
-            xhat = (Float32(x2[i, c]) - mean) * inv_std
-            y2[i, c] = xhat * Float32(scale[c]) + Float32(offset[c])
+            xhat = (x2[i, c] - mean) * inv_std
+            y2[i, c] = xhat * sf[c] + of[c]
         end
     end
     return reshape(y2, size(x))

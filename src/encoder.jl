@@ -64,15 +64,46 @@ function cat_neighbors_nodes(
     zero_based::Bool = false,
 )
     L, K, Cn = size(h_neighbors)
-    gathered = gather_nodes_by_edge(h_nodes, E_idx; zero_based = zero_based)
-    Cg = size(gathered, 3)
+    size(E_idx) == (L, K) || throw(ArgumentError("E_idx must have shape (L,K)"))
+    Cg = size(h_nodes, 2)
+    N = size(h_nodes, 1)
+    offset = zero_based ? 1 : 0
     out = Array{Float32}(undef, L, K, Cn + Cg)
     @inbounds for i in 1:L, k in 1:K
+        idx = Int(E_idx[i, k]) + offset
+        1 <= idx <= N || throw(ArgumentError("neighbor index out of bounds"))
         for c in 1:Cn
             out[i, k, c] = Float32(h_neighbors[i, k, c])
         end
         for c in 1:Cg
-            out[i, k, Cn + c] = gathered[i, k, c]
+            out[i, k, Cn + c] = Float32(h_nodes[idx, c])
+        end
+    end
+    return out
+end
+
+function _encoder_message_input(
+    h_V::AbstractMatrix{<:Real},
+    h_E::AbstractArray{<:Real, 3},
+    E_idx::AbstractMatrix{<:Integer},
+)
+    L, K, Ce = size(h_E)
+    D = size(h_V, 2)
+    size(h_V, 1) == L || throw(ArgumentError("h_V rows must match h_E rows"))
+    size(E_idx) == (L, K) || throw(ArgumentError("E_idx must have shape (L,K)"))
+    N = size(h_V, 1)
+    out = Array{Float32}(undef, L, K, D + Ce + D)
+    @inbounds for i in 1:L, k in 1:K
+        idx = Int(E_idx[i, k])
+        1 <= idx <= N || throw(ArgumentError("neighbor index out of bounds"))
+        for c in 1:D
+            out[i, k, c] = Float32(h_V[i, c])
+        end
+        for c in 1:Ce
+            out[i, k, D + c] = Float32(h_E[i, k, c])
+        end
+        for c in 1:D
+            out[i, k, D + Ce + c] = Float32(h_V[idx, c])
         end
     end
     return out
@@ -99,19 +130,17 @@ function enc_layer_forward(
     length(mask_V) == L || throw(ArgumentError("mask_V length must match L"))
     size(mask_attend) == (L, K) || throw(ArgumentError("mask_attend must have shape (L,K)"))
 
-    h_EV = cat_neighbors_nodes(h_V, h_E, E_idx)
-    h_V_expand = Array{Float32}(undef, L, K, size(h_V, 2))
-    @inbounds for i in 1:L, k in 1:K, c in 1:size(h_V, 2)
-        h_V_expand[i, k, c] = Float32(h_V[i, c])
-    end
-    h_EV_full = cat(h_V_expand, h_EV; dims = 3)
+    h_Vf = h_V isa AbstractMatrix{Float32} ? h_V : Float32.(h_V)
+    h_Ef = h_E isa AbstractArray{Float32, 3} ? h_E : Float32.(h_E)
+
+    h_EV_full = _encoder_message_input(h_Vf, h_Ef, E_idx)
 
     h_message = linear_lastdim(gelu_exact(linear_lastdim(gelu_exact(linear_lastdim(h_EV_full, params.W1_w, params.W1_b)), params.W2_w, params.W2_b)), params.W3_w, params.W3_b)
     @inbounds for i in 1:L, k in 1:K, c in 1:size(h_message, 3)
         h_message[i, k, c] *= Float32(mask_attend[i, k])
     end
     dh = dropdims(sum(h_message; dims = 2), dims = 2) ./ Float32(scale)
-    h_V1 = layernorm_lastdim(Float32.(h_V) .+ dh, params.norm1_scale, params.norm1_offset; eps = 1e-5)
+    h_V1 = layernorm_lastdim(h_Vf .+ dh, params.norm1_scale, params.norm1_offset; eps = 1e-5)
 
     dh2 = positionwise_ff(h_V1, params.dense)
     h_V2 = layernorm_lastdim(h_V1 .+ dh2, params.norm2_scale, params.norm2_offset; eps = 1e-5)
@@ -119,15 +148,10 @@ function enc_layer_forward(
         h_V2[i, c] *= Float32(mask_V[i])
     end
 
-    h_EV2 = cat_neighbors_nodes(h_V2, h_E, E_idx)
-    h_V_expand2 = Array{Float32}(undef, L, K, size(h_V2, 2))
-    @inbounds for i in 1:L, k in 1:K, c in 1:size(h_V2, 2)
-        h_V_expand2[i, k, c] = Float32(h_V2[i, c])
-    end
-    h_EV_full2 = cat(h_V_expand2, h_EV2; dims = 3)
+    h_EV_full2 = _encoder_message_input(h_V2, h_Ef, E_idx)
 
     h_message2 = linear_lastdim(gelu_exact(linear_lastdim(gelu_exact(linear_lastdim(h_EV_full2, params.W11_w, params.W11_b)), params.W12_w, params.W12_b)), params.W13_w, params.W13_b)
-    h_E2 = layernorm_lastdim(Float32.(h_E) .+ h_message2, params.norm3_scale, params.norm3_offset; eps = 1e-5)
+    h_E2 = layernorm_lastdim(h_Ef .+ h_message2, params.norm3_scale, params.norm3_offset; eps = 1e-5)
     return (h_V = h_V2, h_E = h_E2)
 end
 

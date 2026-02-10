@@ -28,6 +28,60 @@ end
     @test bias_fix[2, 2] == 1f7
     @test sum(bias_fix[2, :]) == 1f7
     @test all(bias_fix[[1, 3, 4], :] .== 0f0)
+
+    pos_info = prep_pos("A10-11,B"; residue = [10, 11, 12, 10, 11], chain = ["A", "A", "A", "B", "B"])
+    @test pos_info.pos == [0, 1, 3, 4]
+end
+
+@testset "PDB Prep Parity" begin
+    fixture_path = joinpath(
+        pkgdir(ProteinMPNN),
+        "reference",
+        "baselines",
+        "1O91_chainA_seed0_batch2_temp0p1.npz",
+    )
+    fixture = load_baseline_npz(fixture_path)
+    pdb_path = joinpath(pkgdir(ProteinMPNN), "..", "ColabDesign", "mpnn", "pdb", "1O91.pdb")
+
+    prepped = prep_inputs(
+        pdb_filename = pdb_path,
+        chain = "A",
+        ignore_missing = true,
+    )
+
+    @test prepped.lengths == vec(Int.(fixture["inputs_lengths"]))
+    @test prepped.S == vec(Int32.(fixture["inputs_S"]))
+    @test prepped.residue_idx == vec(Int32.(fixture["inputs_residue_idx"]))
+    @test prepped.chain_idx == vec(Int.(fixture["inputs_chain_idx"]))
+    @test maximum(abs.(prepped.X .- fixture["inputs_X"])) <= 1e-6
+    @test maximum(abs.(prepped.mask .- fixture["inputs_mask"])) <= 1e-6
+    @test maximum(abs.(prepped.bias .- fixture["inputs_bias"])) <= 1e-6
+
+    from_pdb = prep_pdb(
+        pdb_path;
+        chain = "A",
+        ignore_missing = true,
+    )
+    atom_idx = [1, 2, 3, 5]  # N, CA, C, O
+    @test maximum(abs.(from_pdb.batch.all_atom_positions[:, atom_idx, :] .- fixture["inputs_X"])) <= 1e-6
+    @test maximum(abs.(from_pdb.batch.all_atom_mask[:, 2] .- fixture["inputs_mask"])) <= 1e-6
+
+    r1 = Int(prepped.pdb.idx.residue[1])
+    r2 = Int(prepped.pdb.idx.residue[2])
+    fixed_vec = prep_inputs(
+        pdb_filename = pdb_path,
+        chain = "A",
+        ignore_missing = true,
+        fix_pos = [1, 2],
+    )
+    fixed_str = prep_inputs(
+        pdb_filename = pdb_path,
+        chain = "A",
+        ignore_missing = true,
+        fix_pos = "A$(r1)-$(r2)",
+    )
+    @test fixed_vec.fix_pos == fixed_str.fix_pos
+    @test maximum(abs.(fixed_vec.bias .- fixed_str.bias)) <= 1e-6
 end
 
 @testset "Baseline Fixture" begin
@@ -350,6 +404,7 @@ end
     chain_idx = vec(Int.(fixture["inputs_chain_idx"]))
 
     order = Int.(fixture["sample_ctrl_order"]) .+ 1
+    order_m = ndims(order) == 1 ? reshape(order, :, 1) : order
     bias_internal = fixture["sample_ctrl_bias_internal"]
     gumbel = fixture["sample_ctrl_gumbel"]
 
@@ -368,4 +423,69 @@ end
     @test maximum(abs.(out.S .- fixture["sample_ctrl_S_internal"])) <= 1e-6
     @test maximum(abs.(out.logits_internal .- fixture["sample_ctrl_logits_internal"])) <= 1.6e-4
     @test maximum(abs.(aa_convert(out.logits_internal; rev = true) .- fixture["sample_ctrl_logits_af"])) <= 1.6e-4
+end
+
+@testset "High-Level sample_parallel" begin
+    fixture_path = joinpath(
+        pkgdir(ProteinMPNN),
+        "reference",
+        "baselines",
+        "1O91_chainA_seed0_batch2_temp0p1.npz",
+    )
+    fixture = load_baseline_npz(fixture_path)
+    params = params_from_fixture(fixture)
+    model = ProteinMPNNModel(params, :vanilla, "fixture", "", "", "", "", nothing)
+
+    pdb_path = joinpath(pkgdir(ProteinMPNN), "..", "ColabDesign", "mpnn", "pdb", "1O91.pdb")
+    prepared = prep_inputs(model; pdb_filename = pdb_path, chain = "A", ignore_missing = true)
+    @test model.prepared_inputs === prepared
+
+    order = Int.(fixture["sample_ctrl_order"]) .+ 1
+    order_m = ndims(order) == 1 ? reshape(order, :, 1) : order
+    gumbel = Float32.(fixture["sample_ctrl_gumbel"])
+    bias_af = aa_convert(Float32.(fixture["sample_ctrl_bias_internal"]); rev = true)
+
+    out = sample_parallel(
+        model;
+        batch = 1,
+        temperature = 0.1,
+        decoding_order = order_m,
+        gumbel_noise = reshape(gumbel, 1, size(gumbel, 1), size(gumbel, 2), size(gumbel, 3)),
+        bias = bias_af,
+    )
+
+    @test out.decoding_order[1, :, :] == order_m
+    @test maximum(abs.(out.S[1, :, :] .- aa_convert(fixture["sample_ctrl_S_internal"]; rev = true))) <= 1e-6
+    @test maximum(abs.(out.logits[1, :, :] .- fixture["sample_ctrl_logits_af"])) <= 1.6e-4
+    @test length(out.seq) == 1
+    @test out.seq[1] isa String
+    @test size(out.score) == (1,)
+    @test size(out.seqid) == (1,)
+end
+
+@testset "High-Level score/get_logits" begin
+    fixture_path = joinpath(
+        pkgdir(ProteinMPNN),
+        "reference",
+        "baselines",
+        "1O91_chainA_seed0_batch2_temp0p1.npz",
+    )
+    fixture = load_baseline_npz(fixture_path)
+    params = params_from_fixture(fixture)
+    model = ProteinMPNNModel(params, :vanilla, "fixture", "", "", "", "", nothing)
+
+    pdb_path = joinpath(pkgdir(ProteinMPNN), "..", "ColabDesign", "mpnn", "pdb", "1O91.pdb")
+    prep_inputs(model; pdb_filename = pdb_path, chain = "A", ignore_missing = true)
+
+    native = score(
+        model;
+        S = vec(Int.(fixture["inputs_S"])),
+        decoding_order = fixture["native_decoding_order"],
+    )
+    @test maximum(abs.(native.logits .- fixture["native_logits"])) <= 2.5e-4
+    @test abs(native.score - Float32(fixture["native_score"])) <= 2e-5
+    @test abs(native.seqid - Float32(fixture["native_seqid"])) <= 1e-6
+
+    uncond_logits = get_unconditional_logits(model)
+    @test maximum(abs.(uncond_logits .- fixture["unconditional_logits"])) <= 2.5e-4
 end
