@@ -8,6 +8,7 @@ using Random
 using LinearAlgebra: mul!
 using SpecialFunctions: erf
 using Statistics: mean
+using Zygote: @ignore_derivatives
 
 export AF_ALPHABET, MPNN_ALPHABET
 export one_hot_aa, aa_convert, chain_index_from_lengths, make_bias, load_baseline_npz
@@ -37,6 +38,7 @@ export linear_lastdim_zygote, layernorm_lastdim_zygote
 export gather_nodes_by_edge_zygote, cat_neighbors_nodes_zygote
 export positionwise_ff_zygote, enc_layer_forward_zygote, encoder_stack_forward_zygote
 export dec_layer_forward_zygote
+export encode_structure, decode_zygote, score_logits_zygote
 export ProteinMPNNModel, mk_mpnn_model
 export SamplingStepContext
 export sample_with_gumbel

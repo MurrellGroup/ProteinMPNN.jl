@@ -185,3 +185,195 @@ function dec_layer_forward_zygote(
     h_V2 = layernorm_lastdim_zygote(h_V1 .+ dh2, params.norm2_scale, params.norm2_offset; eps = 1e-5)
     return h_V2 .* reshape(mask_V, L, 1)
 end
+
+# ── Full pipeline: encode + decode with Zygote-safe decoder ──────────────
+
+"""
+    encode_structure(params, X, mask, residue_idx, chain_idx)
+
+Pre-compute ProteinMPNN structure encoding (non-differentiable).
+
+Returns a NamedTuple with encoder outputs and graph data. Call this once
+outside the AD graph, then pass the result to `decode_zygote`.
+
+- `X`: backbone coordinates `(L, 4, 3)` for N, CA, C, O
+- `mask`: residue mask `(L,)` with 1.0 for valid residues
+- `residue_idx`: 1-based residue indices `(L,)`
+- `chain_idx`: chain indices `(L,)`
+"""
+function encode_structure(
+    params::ProteinMPNNParams,
+    X::AbstractArray{<:Real, 3},
+    mask::AbstractVector{<:Real},
+    residue_idx::AbstractVector{<:Integer},
+    chain_idx::AbstractVector{<:Integer},
+)
+    raw = raw_edge_features(X, mask, residue_idx, chain_idx; top_k = params.k_neighbors, num_rbf = 16)
+    projected = project_edge_embeddings(raw.positional_onehot, raw.rbf_all, params.edge_projection; eps = 1e-5)
+    h_E0 = initial_edge_state(projected.E_norm, params.W_e_w, params.W_e_b)
+    h_V0 = zeros(Float32, size(h_E0, 1), size(h_E0, 3))
+    enc = encoder_stack_forward(h_V0, h_E0, raw.E_idx, mask, raw.mask_attend, params.enc_layers; scale = 30.0)
+    return (h_V = enc.h_V, h_E = enc.h_E, E_idx = raw.E_idx, mask = Float32.(mask))
+end
+
+"""
+    _gather_2d_zygote(mat, E_idx)
+
+GPU/Zygote-safe version of `gather_2d_by_neighbors`.
+Returns `out[i, k] = mat[i, E_idx[i, k]]` for all `(i, k)`.
+Uses linear indexing to avoid `@inbounds` loops.
+"""
+function _gather_2d_zygote(mat::AbstractMatrix{<:Real}, E_idx::AbstractMatrix{<:Integer})
+    L, K = size(E_idx)
+    T = eltype(E_idx)
+    # Create row indices on same device as E_idx via similar + copyto!
+    row_cpu = repeat(T.(1:L), 1, K)
+    row_idx = similar(E_idx)
+    @ignore_derivatives copyto!(row_idx, row_cpu)
+    # Linear index: (col-1) * nrows + row  (column-major)
+    linear_idx = (E_idx .- oneunit(T)) .* T(L) .+ row_idx
+    return reshape(mat[vec(linear_idx)], size(E_idx))
+end
+
+"""
+    _decoder_conditional_forward_zygote(h_V_enc, h_E_enc, E_idx, mask, h_S, dec_layers, ar_mask)
+
+Zygote-safe conditional decoder. Replaces in-place mask construction with
+pure broadcasting, uses `cat_neighbors_nodes_zygote` and `dec_layer_forward_zygote`.
+
+All operations are GPU-safe (no `@inbounds` loops, no `Array(undef)`).
+Encoder context (`h_V_enc`, `h_E_enc`) is treated as constant. Gradients
+flow through `h_S` (the embedded sequence) and back to the soft sequence.
+"""
+function _decoder_conditional_forward_zygote(
+    h_V_enc::AbstractMatrix{<:Real},
+    h_E_enc::AbstractArray{<:Real, 3},
+    E_idx::AbstractMatrix{<:Integer},
+    mask::AbstractVector{<:Real},
+    h_S::AbstractMatrix{<:Real},
+    dec_layers::AbstractVector{<:DecLayerParams},
+    ar_mask::AbstractMatrix{<:Real},
+)
+    # Pre-compute encoder context (constant w.r.t. sequence)
+    # Uses Zygote/GPU-safe ops throughout (no @inbounds loops)
+    h_EXV_encoder_fw, mask_bw = @ignore_derivatives begin
+        zero_h_V = fill!(similar(h_V_enc), 0f0)
+        h_EX_encoder = cat_neighbors_nodes_zygote(zero_h_V, h_E_enc, E_idx)
+        h_EXV_encoder = cat_neighbors_nodes_zygote(h_V_enc, h_EX_encoder, E_idx)
+
+        ar_mask_attend = _gather_2d_zygote(ar_mask, E_idx)
+        m_vec = reshape(Float32.(mask), :, 1)
+        _mask_bw = m_vec .* ar_mask_attend
+        mask_fw = m_vec .* (1f0 .- ar_mask_attend)
+
+        L, K = size(E_idx)
+        _h_EXV_encoder_fw = h_EXV_encoder .* reshape(mask_fw, L, K, 1)
+        (_h_EXV_encoder_fw, _mask_bw)
+    end
+
+    # Sequence-dependent context (differentiable w.r.t. h_S)
+    h_ES = cat_neighbors_nodes_zygote(h_S, h_E_enc, E_idx)
+
+    L, K = size(E_idx)
+    mask_bw_3d = reshape(mask_bw, L, K, 1)
+
+    h_V = h_V_enc
+    for layer in dec_layers
+        h_ESV = cat_neighbors_nodes_zygote(h_V, h_ES, E_idx)
+        h_ESV = mask_bw_3d .* h_ESV .+ h_EXV_encoder_fw
+        h_V = dec_layer_forward_zygote(h_V, h_ESV, mask, layer; scale = 30.0)
+    end
+    return h_V
+end
+
+"""
+    decode_zygote(params, encoded, S; ar_mask=nothing, decoding_order=nothing)
+
+Zygote-safe decoder: compute logits from a pre-encoded structure and a
+(possibly soft) sequence `S`. Gradients flow through `S`.
+
+- `params`: `ProteinMPNNParams`
+- `encoded`: NamedTuple from `encode_structure`
+- `S`: sequence — integer indices, one-hot `(L, 20)` or `(L, 21)`, or soft probabilities.
+        Uses AlphaFold alphabet order (ARNDCQEGHILKMFPSTWYV).
+- `ar_mask`: pre-computed autoregressive mask `(L, L)`, or
+- `decoding_order`: integer vector `(L,)` specifying decode order (1-based)
+"""
+# GPU-safe aa_convert: pad 20→21 with device-matching zeros, then reorder.
+# Uses non-mutating ops only (no fill!) so Zygote can differentiate through it.
+function _aa_convert_zygote(S::AbstractArray)
+    y = S
+    if size(y, ndims(y)) == 20
+        # Create a column of zeros on the same device, without mutation
+        pad = y[ntuple(_ -> :, ndims(y) - 1)..., 1:1] .* 0f0
+        y = cat(y, pad; dims = ndims(y))
+    elseif size(y, ndims(y)) != 21
+        throw(ArgumentError("_aa_convert_zygote expects last dim 20 or 21"))
+    end
+    return _reorder_lastdim(y, _AF_TO_MPNN)
+end
+
+# GPU-safe reverse aa_convert.
+function _aa_unconvert_zygote(x::AbstractArray)
+    return _reorder_lastdim(x, _MPNN_TO_AF)
+end
+
+function decode_zygote(
+    params::ProteinMPNNParams,
+    encoded::NamedTuple,
+    S::AbstractArray;
+    ar_mask::Union{Nothing, AbstractMatrix{<:Real}} = nothing,
+    decoding_order::Union{Nothing, AbstractArray{<:Integer}} = nothing,
+)
+    S_mpnn = _aa_convert_zygote(S)
+    h_S = linear_lastdim_zygote(S_mpnn, params.W_s, nothing)
+
+    ar = if ar_mask !== nothing
+        Float32.(ar_mask)
+    else
+        decoding_order === nothing && throw(ArgumentError(
+            "either ar_mask or decoding_order must be provided when S is given",
+        ))
+        @ignore_derivatives get_ar_mask(decoding_order)
+    end
+
+    # Move ar_mask to same device as encoded state (ar comes from CPU get_ar_mask)
+    ar_dev = @ignore_derivatives begin
+        _ar = similar(encoded.h_V, Float32, size(ar))
+        copyto!(_ar, Float32.(ar))
+        _ar
+    end
+
+    h_V_dec = _decoder_conditional_forward_zygote(
+        encoded.h_V, encoded.h_E, encoded.E_idx, encoded.mask,
+        h_S, params.dec_layers, ar_dev,
+    )
+    logits_internal = linear_lastdim_zygote(h_V_dec, params.W_out_w, params.W_out_b)
+
+    return (
+        logits_internal = logits_internal,
+        logits = _aa_unconvert_zygote(logits_internal),
+    )
+end
+
+"""
+    score_logits_zygote(params, X, mask, residue_idx, chain_idx; S, ar_mask, decoding_order)
+
+Zygote-safe full scoring pipeline. Computes structure encoding once
+(outside the AD graph), then runs the Zygote-safe decoder.
+
+Same signature as `score_logits` but differentiable w.r.t. `S`.
+"""
+function score_logits_zygote(
+    params::ProteinMPNNParams,
+    X::AbstractArray{<:Real, 3},
+    mask::AbstractVector{<:Real},
+    residue_idx::AbstractVector{<:Integer},
+    chain_idx::AbstractVector{<:Integer};
+    S::AbstractArray,
+    ar_mask::Union{Nothing, AbstractMatrix{<:Real}} = nothing,
+    decoding_order::Union{Nothing, AbstractArray{<:Integer}} = nothing,
+)
+    encoded = @ignore_derivatives encode_structure(params, X, mask, residue_idx, chain_idx)
+    return decode_zygote(params, encoded, S; ar_mask = ar_mask, decoding_order = decoding_order)
+end

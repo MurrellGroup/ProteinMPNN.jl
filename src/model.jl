@@ -1,12 +1,18 @@
-struct ProteinMPNNParams
-    edge_projection::EdgeProjectionParams
-    W_e_w::Matrix{Float32}
-    W_e_b::Vector{Float32}
-    W_s::Matrix{Float32}
-    enc_layers::Vector{EncLayerParams}
-    dec_layers::Vector{DecLayerParams}
-    W_out_w::Matrix{Float32}
-    W_out_b::Vector{Float32}
+struct ProteinMPNNParams{
+    TEP<:EdgeProjectionParams,
+    TW<:AbstractMatrix,
+    TV<:AbstractVector,
+    TEL<:EncLayerParams,
+    TDL<:DecLayerParams,
+}
+    edge_projection::TEP
+    W_e_w::TW
+    W_e_b::TV
+    W_s::TW
+    enc_layers::Vector{TEL}
+    dec_layers::Vector{TDL}
+    W_out_w::TW
+    W_out_b::TV
     k_neighbors::Int
 end
 
