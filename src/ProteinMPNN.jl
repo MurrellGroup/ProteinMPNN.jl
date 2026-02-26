@@ -44,6 +44,8 @@ export SamplingStepContext
 export sample_with_gumbel
 export sample_parallel
 export score, get_logits, get_unconditional_logits
+export to_gpu, to_cpu
+export gumbel_noise_gpu, gumbel_argmax_onehot_gpu, jacobi_sample_gpu
 
 include("alphabet.jl")
 include("inputs.jl")
@@ -63,5 +65,12 @@ include("model_api.jl")
 include("ad_zygote.jl")
 include("sampling.jl")
 include("joint_design.jl")
+
+# Stub functions for GPU extension (loaded when CUDA is available)
+function to_gpu end
+function to_cpu end
+function gumbel_noise_gpu end
+function gumbel_argmax_onehot_gpu end
+function jacobi_sample_gpu end
 
 end # module ProteinMPNN
